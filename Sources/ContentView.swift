@@ -6,9 +6,14 @@ import UniformTypeIdentifiers
 import Combine
 
 // ============================================================
-// 閲覧モード付きボード 第3版
+// 閲覧モード付きボード 第4版（部品の操作を強化）
+// ・回転、反転、縦横の自由な伸縮、トリミング
+// ・コピー / カット / 貼り付け、重なり順4種
+// ・PDFも写真と同じ普通の部品として扱う
+// ・拡大窓の高速化（動かしている間は軽い表示、止まるとくっきり）
+// --- 以下は第3版まで ---
 // ・第2版の全機能
-// ・PDFを下絵として読み込み（拡大してもくっきり）
+// ・PDFの読み込み（拡大してもくっきり）
 // ・キャンバスを 40000×40000 に拡大（旧データは自動で中央へ移動）
 // ・部品のロック、写真とPDFは縦横比を保って拡大縮小
 // ・描画 / 閲覧モード、長方形の拡大窓（1〜5倍）
@@ -69,6 +74,90 @@ struct BoardItem: Codable, Identifiable, Equatable {
     // ここから下は第3版で追加。古い保存データに無いので必ず Optional にする
     var page: Int? = nil
     var locked: Bool? = nil
+    // 第4版で追加（同じく Optional）
+    var rotation: CGFloat? = nil
+    var flipH: Bool? = nil
+    var flipV: Bool? = nil
+    var crop: CGRect? = nil
+    var freeAspect: Bool? = nil
+}
+
+enum BoardGeometry {
+    static func rotateVector(_ v: CGPoint, by a: CGFloat) -> CGPoint {
+        if a == 0 {
+            return v
+        }
+        return CGPoint(x: v.x * cos(a) - v.y * sin(a), y: v.x * sin(a) + v.y * cos(a))
+    }
+
+    static func rotate(_ p: CGPoint, around c: CGPoint, by a: CGFloat) -> CGPoint {
+        let v = rotateVector(CGPoint(x: p.x - c.x, y: p.y - c.y), by: a)
+        return CGPoint(x: c.x + v.x, y: c.y + v.y)
+    }
+
+    static func normalizeAngle(_ a: CGFloat) -> CGFloat {
+        var r = a.truncatingRemainder(dividingBy: 2 * CGFloat.pi)
+        if r > CGFloat.pi {
+            r -= 2 * CGFloat.pi
+        }
+        if r <= -CGFloat.pi {
+            r += 2 * CGFloat.pi
+        }
+        return r
+    }
+}
+
+extension BoardItem {
+    var angle: CGFloat {
+        rotation ?? 0
+    }
+
+    var centerPoint: CGPoint {
+        CGPoint(x: frame.midX, y: frame.midY)
+    }
+
+    var isLocked: Bool {
+        locked ?? false
+    }
+
+    /// 元画像のうち表示する範囲（0〜1 の割合）
+    var cropRect: CGRect {
+        guard let c = crop, c.width > 0.001, c.height > 0.001 else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        return c
+    }
+
+    var isTransformed: Bool {
+        angle != 0 || (flipH ?? false) || (flipV ?? false)
+    }
+
+    /// 回転と反転（部品の中心が基準）
+    var visualTransform: CGAffineTransform {
+        CGAffineTransform(rotationAngle: angle)
+            .scaledBy(x: (flipH ?? false) ? -1 : 1, y: (flipV ?? false) ? -1 : 1)
+    }
+
+    /// 回転後の見た目を囲む長方形
+    var visualBounds: CGRect {
+        if angle == 0 {
+            return frame
+        }
+        let c = centerPoint
+        let t = CGAffineTransform(translationX: c.x, y: c.y)
+            .rotated(by: angle)
+            .translatedBy(x: -c.x, y: -c.y)
+        return frame.applying(t)
+    }
+
+    /// 原稿上の点を、回転前の部品の座標に直す
+    func toLocal(_ p: CGPoint) -> CGPoint {
+        BoardGeometry.rotate(p, around: centerPoint, by: -angle)
+    }
+
+    func toWorld(_ p: CGPoint) -> CGPoint {
+        BoardGeometry.rotate(p, around: centerPoint, by: angle)
+    }
 }
 
 struct BoardConnector: Codable, Identifiable, Equatable {
@@ -238,6 +327,36 @@ final class PDFStore {
         }
         return doc?.page(at: index + 1)
     }
+
+    private var rasters: [String: UIImage] = [:]
+
+    /// 軽い表示やトリミング画面で使う、ページを画像にしたもの（1回作ったら使い回す）
+    func raster(ref: String, board: UUID, index: Int) -> UIImage? {
+        let key = board.uuidString + "/" + ref + "#\(index)"
+        lock.lock()
+        let cached = rasters[key]
+        lock.unlock()
+        if let cached = cached {
+            return cached
+        }
+        guard let page = page(ref: ref, board: board, index: index) else { return nil }
+        let box = page.getBoxRect(.cropBox)
+        guard box.width > 0, box.height > 0 else { return nil }
+        let s = min(2400 / max(box.width, box.height), 4)
+        let size = CGSize(width: max(1, box.width * s), height: max(1, box.height * s))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            ItemRenderer.drawPDF(page, in: CGRect(origin: .zero, size: size), ctx: ctx.cgContext)
+        }
+        lock.lock()
+        rasters[key] = image
+        lock.unlock()
+        return image
+    }
 }
 
 // MARK: - 描画ルーチン（画面・拡大窓・書き出しで共通）
@@ -349,7 +468,32 @@ enum ItemRenderer {
         )
     }
 
-    static func draw(_ item: BoardItem, in rect: CGRect, image: UIImage?, board: UUID?) {
+    /// トリミング時に、元画像全体をどこに描けば rect に切り抜いた範囲が収まるか
+    static func fullRect(for rect: CGRect, crop: CGRect) -> CGRect {
+        CGRect(
+            x: rect.minX - crop.minX / crop.width * rect.width,
+            y: rect.minY - crop.minY / crop.height * rect.height,
+            width: rect.width / crop.width,
+            height: rect.height / crop.height
+        )
+    }
+
+    /// applyTransform が true のとき、回転と反転もここで掛ける（拡大窓・書き出し用）。
+    /// 画面上の部品はビュー側で回転させるので false で呼ぶ
+    static func draw(_ item: BoardItem, in rect: CGRect, image: UIImage?, board: UUID?, fastPDF: Bool = false, applyTransform: Bool = true) {
+        guard applyTransform, item.isTransformed, let ctx = UIGraphicsGetCurrentContext() else {
+            drawBody(item, in: rect, image: image, board: board, fastPDF: fastPDF)
+            return
+        }
+        ctx.saveGState()
+        ctx.translateBy(x: rect.midX, y: rect.midY)
+        ctx.concatenate(item.visualTransform)
+        ctx.translateBy(x: -rect.midX, y: -rect.midY)
+        drawBody(item, in: rect, image: image, board: board, fastPDF: fastPDF)
+        ctx.restoreGState()
+    }
+
+    static func drawBody(_ item: BoardItem, in rect: CGRect, image: UIImage?, board: UUID?, fastPDF: Bool) {
         let color = UIColor(hex: item.colorHex)
         switch item.kind {
         case .text:
@@ -385,10 +529,11 @@ enum ItemRenderer {
 
         case .image:
             if let image = image, image.size.width > 0, image.size.height > 0 {
-                let s = min(rect.width / image.size.width, rect.height / image.size.height)
-                let w = image.size.width * s
-                let h = image.size.height * s
-                image.draw(in: CGRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h))
+                let ctx = UIGraphicsGetCurrentContext()
+                ctx?.saveGState()
+                ctx?.clip(to: rect)
+                image.draw(in: fullRect(for: rect, crop: item.cropRect))
+                ctx?.restoreGState()
             } else {
                 UIColor(white: 0.9, alpha: 1).setFill()
                 UIBezierPath(rect: rect).fill()
@@ -398,11 +543,17 @@ enum ItemRenderer {
         case .pdf:
             UIColor.white.setFill()
             UIBezierPath(rect: rect).fill()
-            if let ref = item.fileRef,
-               let board = board,
-               let page = PDFStore.shared.page(ref: ref, board: board, index: item.page ?? 0),
-               let ctx = UIGraphicsGetCurrentContext() {
-                drawPDF(page, in: rect, ctx: ctx)
+            if let ref = item.fileRef, let board = board, let ctx = UIGraphicsGetCurrentContext() {
+                let full = fullRect(for: rect, crop: item.cropRect)
+                ctx.saveGState()
+                ctx.clip(to: rect)
+                if fastPDF, let raster = PDFStore.shared.raster(ref: ref, board: board, index: item.page ?? 0) {
+                    // 動かしている間は画像で軽く描く
+                    raster.draw(in: full)
+                } else if let page = PDFStore.shared.page(ref: ref, board: board, index: item.page ?? 0) {
+                    drawPDF(page, in: full, ctx: ctx)
+                }
+                ctx.restoreGState()
             } else {
                 drawText("PDF", in: rect, size: 16, color: UIColor.gray, centered: true)
             }
@@ -513,7 +664,7 @@ enum BoardRenderer {
     }
 
     /// 呼び出し側で「原稿の座標 = 描画先の座標」になるよう変換済みであること
-    static func drawContent(in rect: CGRect, ink: UIImage?, data: BoardData, images: [String: UIImage], board: UUID?) {
+    static func drawContent(in rect: CGRect, ink: UIImage?, data: BoardData, images: [String: UIImage], board: UUID?, fastPDF: Bool) {
         if data.showGrid {
             drawGrid(in: rect)
         }
@@ -521,17 +672,17 @@ enum BoardRenderer {
         UIColor(white: 0.4, alpha: 1).setStroke()
         cons.lineWidth = 2
         cons.stroke()
-        for item in data.items where item.frame.intersects(rect) {
+        for item in data.items where item.visualBounds.intersects(rect) {
             var img: UIImage?
             if let ref = item.fileRef {
                 img = images[ref]
             }
-            ItemRenderer.draw(item, in: item.frame, image: img, board: board)
+            ItemRenderer.draw(item, in: item.frame, image: img, board: board, fastPDF: fastPDF)
         }
         ink?.draw(in: rect)
     }
 
-    static func image(rect: CGRect, scale: CGFloat, drawing: PKDrawing, data: BoardData, images: [String: UIImage], board: UUID?) -> UIImage {
+    static func image(rect: CGRect, scale: CGFloat, drawing: PKDrawing, data: BoardData, images: [String: UIImage], board: UUID?, fastPDF: Bool = false) -> UIImage {
         let ink = inkImage(drawing, rect: rect, scale: scale)
         let size = CGSize(width: max(1, rect.width * scale), height: max(1, rect.height * scale))
         let format = UIGraphicsImageRendererFormat()
@@ -544,7 +695,7 @@ enum BoardRenderer {
             let c = ctx.cgContext
             c.scaleBy(x: scale, y: scale)
             c.translateBy(x: -rect.minX, y: -rect.minY)
-            drawContent(in: rect, ink: ink, data: data, images: images, board: board)
+            drawContent(in: rect, ink: ink, data: data, images: images, board: board, fastPDF: fastPDF)
         }
     }
 
@@ -556,7 +707,7 @@ enum BoardRenderer {
             ctx.beginPage()
             let c = ctx.cgContext
             c.translateBy(x: -rect.minX, y: -rect.minY)
-            drawContent(in: rect, ink: ink, data: data, images: images, board: board)
+            drawContent(in: rect, ink: ink, data: data, images: images, board: board, fastPDF: false)
         }
     }
 }
@@ -580,6 +731,7 @@ final class BoardModel: ObservableObject {
     @Published var scenes: [BoardScene] = []
     @Published var selectedKind: ItemKind? = nil
     @Published var selectedLocked = false
+    @Published var selectedFreeAspect = false
     @Published var hint: String? = nil
 
     weak var controller: BoardViewController?
@@ -744,14 +896,14 @@ struct ContentView: View {
                         Label("写真を選ぶ", systemImage: "photo")
                     }
                     Button {
-                        model.controller?.pickPDF()
-                    } label: {
-                        Label("PDFを下絵として読み込む", systemImage: "doc.richtext")
-                    }
-                    Button {
                         model.controller?.pickFile()
                     } label: {
-                        Label("ファイルを選ぶ", systemImage: "folder")
+                        Label("ファイルを読み込む（PDF・画像など）", systemImage: "folder")
+                    }
+                    Button {
+                        model.controller?.pasteClipboard()
+                    } label: {
+                        Label("貼り付け", systemImage: "doc.on.clipboard")
                     }
                 } label: {
                     IconLabel(symbol: "paperclip")
@@ -888,12 +1040,16 @@ struct ContentView: View {
     }
 }
 
-/// 図形や付箋を選んだときに出る操作バー
+/// 部品を選んだときに出る操作バー
 struct SelectionBar: View {
     @ObservedObject var model: BoardModel
 
+    private var isMedia: Bool {
+        model.selectedKind == .image || model.selectedKind == .pdf
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             if model.selectedKind == .text || model.selectedKind == .sticky || model.selectedKind == .shape {
                 Button("文字を編集") {
                     model.controller?.editSelectionText()
@@ -907,7 +1063,7 @@ struct SelectionBar: View {
                     Button("列を削除") { model.controller?.tableOp(rowDelta: 0, colDelta: -1) }
                 }
             }
-            if model.selectedKind != .image && model.selectedKind != .file && model.selectedKind != .pdf {
+            if !isMedia && model.selectedKind != .file {
                 Menu("色") {
                     ForEach(boardPalette) { c in
                         Button(c.name) {
@@ -923,17 +1079,40 @@ struct SelectionBar: View {
                 }
             }
             Menu("重なり") {
-                Button("最前面へ") { model.controller?.reorderSelection(toFront: true) }
-                Button("最背面へ") { model.controller?.reorderSelection(toFront: false) }
+                Button("最前面へ") { model.controller?.reorderSelection(.front) }
+                Button("一つ前へ") { model.controller?.reorderSelection(.forward) }
+                Button("一つ後ろへ") { model.controller?.reorderSelection(.backward) }
+                Button("最背面へ") { model.controller?.reorderSelection(.back) }
             }
-            Button(model.selectedLocked ? "ロック解除" : "ロック") {
-                model.controller?.toggleLockSelection()
+            Menu("変形") {
+                Button("右に90°回転") { model.controller?.rotateSelection(byDegrees: 90) }
+                Button("左に90°回転") { model.controller?.rotateSelection(byDegrees: -90) }
+                Button("回転を元に戻す") { model.controller?.resetRotation() }
+                Divider()
+                Button("左右反転") { model.controller?.flipSelection(horizontal: true) }
+                Button("上下反転") { model.controller?.flipSelection(horizontal: false) }
+                if isMedia {
+                    Divider()
+                    Button("トリミング") { model.controller?.cropSelection() }
+                    Button("トリミングを解除") { model.controller?.resetCrop() }
+                    Button(model.selectedFreeAspect ? "縦横比を固定する" : "縦横比の固定を外す") {
+                        model.controller?.toggleFreeAspect()
+                    }
+                }
             }
-            Button("複製") {
-                model.controller?.duplicateSelection()
+            Menu("編集") {
+                Button("コピー") { model.controller?.copySelection() }
+                Button("カット") { model.controller?.cutSelection() }
+                Button("貼り付け") { model.controller?.pasteClipboard() }
+                Button("複製") { model.controller?.duplicateSelection() }
             }
-            Button("接続を解除") {
-                model.controller?.disconnectSelection()
+            Menu("その他") {
+                Button(model.selectedLocked ? "ロック解除" : "ロック") {
+                    model.controller?.toggleLockSelection()
+                }
+                Button("接続を解除") {
+                    model.controller?.disconnectSelection()
+                }
             }
             Button("削除", role: .destructive) {
                 model.controller?.deleteSelection()
@@ -1034,7 +1213,7 @@ final class ItemView: UIView {
         if let ref = item.fileRef {
             img = imageProvider?(ref)
         }
-        ItemRenderer.draw(item, in: bounds, image: img, board: boardID)
+        ItemRenderer.draw(item, in: bounds, image: img, board: boardID, fastPDF: false, applyTransform: false)
     }
 
     /// 拡大してもぼやけないよう、表示倍率に合わせて描き直す
@@ -1055,6 +1234,8 @@ final class PDFTileView: UIView {
     private let pdfRef: String?
     private let pdfPage: Int
     private let pdfBoard: UUID?
+    private let lock = NSLock()
+    private var cropValue = CGRect(x: 0, y: 0, width: 1, height: 1)
 
     override class var layerClass: AnyClass {
         CATiledLayer.self
@@ -1079,8 +1260,21 @@ final class PDFTileView: UIView {
         fatalError("init(coder:) は使いません")
     }
 
+    func setCrop(_ crop: CGRect) {
+        lock.lock()
+        let changed = (cropValue != crop)
+        cropValue = crop
+        lock.unlock()
+        if changed {
+            layer.setNeedsDisplay()
+        }
+    }
+
     override func draw(_ layer: CALayer, in ctx: CGContext) {
         let area = layer.bounds
+        lock.lock()
+        let crop = cropValue
+        lock.unlock()
         ctx.setFillColor(UIColor.white.cgColor)
         ctx.fill(area)
         guard let ref = pdfRef,
@@ -1088,7 +1282,155 @@ final class PDFTileView: UIView {
               let page = PDFStore.shared.page(ref: ref, board: board, index: pdfPage) else {
             return
         }
-        ItemRenderer.drawPDF(page, in: area, ctx: ctx)
+        ctx.saveGState()
+        ctx.clip(to: area)
+        ItemRenderer.drawPDF(page, in: ItemRenderer.fullRect(for: area, crop: crop), ctx: ctx)
+        ctx.restoreGState()
+    }
+}
+
+/// 写真やPDFのトリミング画面
+final class CropController: UIViewController {
+    private let image: UIImage
+    private var unit: CGRect
+    private var startUnit = CGRect.zero
+    private let imageView = UIImageView()
+    private let box = UIView()
+    private var handles: [UIView] = []
+    var onDone: ((CGRect) -> Void)?
+
+    init(image: UIImage, crop: CGRect) {
+        self.image = image
+        self.unit = crop
+        super.init(nibName: nil, bundle: nil)
+        self.title = "トリミング"
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) は使いません")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(white: 0.12, alpha: 1)
+
+        imageView.image = image
+        imageView.contentMode = .scaleToFill
+        view.addSubview(imageView)
+
+        box.layer.borderColor = UIColor.systemYellow.cgColor
+        box.layer.borderWidth = 2
+        box.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.10)
+        view.addSubview(box)
+        box.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(moveBox(_:))))
+
+        for i in 0..<4 {
+            let h = UIView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
+            h.backgroundColor = UIColor.systemYellow
+            h.layer.cornerRadius = 20
+            h.layer.borderColor = UIColor.white.cgColor
+            h.layer.borderWidth = 2
+            h.tag = i
+            h.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(resizeBox(_:))))
+            view.addSubview(h)
+            handles.append(h)
+        }
+
+        navigationItem.leftBarButtonItems = [
+            UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(cancelTapped)),
+            UIBarButtonItem(title: "全体に戻す", style: .plain, target: self, action: #selector(resetTapped))
+        ]
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .done, target: self, action: #selector(doneTapped)
+        )
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let area = view.safeAreaLayoutGuide.layoutFrame.insetBy(dx: 30, dy: 30)
+        guard area.width > 0, area.height > 0, image.size.width > 0, image.size.height > 0 else { return }
+        let s = min(area.width / image.size.width, area.height / image.size.height)
+        let w = image.size.width * s
+        let h = image.size.height * s
+        imageView.frame = CGRect(x: area.midX - w / 2, y: area.midY - h / 2, width: w, height: h)
+        layoutBox()
+    }
+
+    private func layoutBox() {
+        let f = imageView.frame
+        let r = CGRect(
+            x: f.minX + unit.minX * f.width,
+            y: f.minY + unit.minY * f.height,
+            width: unit.width * f.width,
+            height: unit.height * f.height
+        )
+        box.frame = r
+        let corners = [
+            CGPoint(x: r.minX, y: r.minY),
+            CGPoint(x: r.maxX, y: r.minY),
+            CGPoint(x: r.minX, y: r.maxY),
+            CGPoint(x: r.maxX, y: r.maxY)
+        ]
+        for (i, h) in handles.enumerated() {
+            h.center = corners[i]
+        }
+    }
+
+    @objc private func moveBox(_ g: UIPanGestureRecognizer) {
+        let f = imageView.frame
+        guard f.width > 0, f.height > 0 else { return }
+        if g.state == .began {
+            startUnit = unit
+        }
+        let t = g.translation(in: view)
+        var u = startUnit
+        u.origin.x = min(max(startUnit.minX + t.x / f.width, 0), 1 - u.width)
+        u.origin.y = min(max(startUnit.minY + t.y / f.height, 0), 1 - u.height)
+        unit = u
+        layoutBox()
+    }
+
+    @objc private func resizeBox(_ g: UIPanGestureRecognizer) {
+        let f = imageView.frame
+        guard f.width > 0, f.height > 0, let tag = g.view?.tag else { return }
+        if g.state == .began {
+            startUnit = unit
+        }
+        let t = g.translation(in: view)
+        let dx = t.x / f.width
+        let dy = t.y / f.height
+        let minSide: CGFloat = 0.05
+        var x0 = startUnit.minX
+        var y0 = startUnit.minY
+        var x1 = startUnit.maxX
+        var y1 = startUnit.maxY
+        if tag == 0 || tag == 2 {
+            x0 = min(max(x0 + dx, 0), x1 - minSide)
+        } else {
+            x1 = max(min(x1 + dx, 1), x0 + minSide)
+        }
+        if tag == 0 || tag == 1 {
+            y0 = min(max(y0 + dy, 0), y1 - minSide)
+        } else {
+            y1 = max(min(y1 + dy, 1), y0 + minSide)
+        }
+        unit = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        layoutBox()
+    }
+
+    @objc private func cancelTapped() {
+        dismiss(animated: true)
+    }
+
+    @objc private func resetTapped() {
+        unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+        layoutBox()
+    }
+
+    @objc private func doneTapped() {
+        let result = unit
+        dismiss(animated: true)
+        onDone?(result)
     }
 }
 
@@ -1150,8 +1492,16 @@ final class BoardViewController: UIViewController,
     QLPreviewControllerDataSource {
 
     private enum DragMode {
-        case none, move, resize
+        case none, move, resize, rotate
     }
+
+    enum ZOrderOp {
+        case front, forward, backward, back
+    }
+
+    // コピーした部品の置き場（ボードをまたいで貼れるよう、アプリ全体で1つ）
+    private static var clipboardItems: [BoardItem] = []
+    private static var clipboardBoard: UUID?
 
     private let model: BoardModel
     private let canvasView = PKCanvasView()
@@ -1164,6 +1514,7 @@ final class BoardViewController: UIViewController,
     private let connectorLayer = CAShapeLayer()
     private let selectionView = UIView()
     private let handleView = UIView()
+    private let rotateHandleView = UIView()
     private var itemViews: [UUID: ItemView] = [:]
     private var pdfViews: [UUID: PDFTileView] = [:]
 
@@ -1179,6 +1530,7 @@ final class BoardViewController: UIViewController,
     private var connectFrom: UUID?
     private var dragMode = DragMode.none
     private var dragStartFrame = CGRect.zero
+    private var dragStartRotation: CGFloat = 0
     private var dragBefore: BoardData?
     private var sceneIndex = -1
     private var previewURL: URL?
@@ -1188,6 +1540,9 @@ final class BoardViewController: UIViewController,
     private var magnification: CGFloat = 2.0
     private var isRendering = false
     private var needsRender = false
+    private let fineQueue = DispatchQueue(label: "board.loupe.fine", qos: .userInitiated)
+    private var loupeGeneration = 0
+    private var fineWorkItem: DispatchWorkItem?
     private var didInitialLayout = false
     private var pendingCenter = false
     private var saveWorkItem: DispatchWorkItem?
@@ -1263,6 +1618,13 @@ final class BoardViewController: UIViewController,
         handleView.layer.borderColor = UIColor.systemBlue.cgColor
         handleView.isHidden = true
         contentView.addSubview(handleView)
+
+        // 回転用のつまみ（部品の上に出る青い丸）
+        rotateHandleView.isUserInteractionEnabled = false
+        rotateHandleView.backgroundColor = .systemBlue
+        rotateHandleView.layer.borderColor = UIColor.white.cgColor
+        rotateHandleView.isHidden = true
+        contentView.addSubview(rotateHandleView)
 
         // 指（ペンOFF時は Pencil も）で部品を選ぶ・動かす
         tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
@@ -1624,6 +1986,22 @@ final class BoardViewController: UIViewController,
 
     // MARK: 部品の表示更新
 
+    /// 部品のビューを、位置・大きさ・回転・反転に合わせて置く
+    private func place(_ target: UIView, for item: BoardItem) {
+        let b = CGRect(origin: .zero, size: item.frame.size)
+        if target.bounds != b {
+            target.bounds = b
+        }
+        let c = item.centerPoint
+        if target.center != c {
+            target.center = c
+        }
+        let t = item.visualTransform
+        if target.transform != t {
+            target.transform = t
+        }
+    }
+
     private func refreshItems() {
         let ids = Set(data.items.map { $0.id })
         for (id, v) in itemViews where !ids.contains(id) {
@@ -1646,10 +2024,8 @@ final class BoardViewController: UIViewController,
                     pdfViews[item.id] = p
                     contentView.addSubview(p)
                 }
-                if p.frame != item.frame {
-                    p.frame = item.frame
-                    p.setNeedsDisplay()
-                }
+                p.setCrop(item.cropRect)
+                place(p, for: item)
                 contentView.bringSubviewToFront(p)
                 continue
             }
@@ -1669,9 +2045,7 @@ final class BoardViewController: UIViewController,
             if v.item != item {
                 v.item = item
             }
-            if v.frame != item.frame {
-                v.frame = item.frame
-            }
+            place(v, for: item)
             contentView.bringSubviewToFront(v)
             v.updateScale(zoom: zoom, screenScale: screenScale)
         }
@@ -1689,13 +2063,18 @@ final class BoardViewController: UIViewController,
     }
 
     private func publishSelection() {
-        let kind = selectedItem?.kind
+        let item = selectedItem
+        let kind = item?.kind
         if model.selectedKind != kind {
             model.selectedKind = kind
         }
-        let locked = selectedItem?.locked ?? false
+        let locked = item?.isLocked ?? false
         if model.selectedLocked != locked {
             model.selectedLocked = locked
+        }
+        let free = item?.freeAspect ?? false
+        if model.selectedFreeAspect != free {
+            model.selectedFreeAspect = free
         }
     }
 
@@ -1705,39 +2084,66 @@ final class BoardViewController: UIViewController,
         publishSelection()
     }
 
+    private func resizeHandleCenter(_ item: BoardItem) -> CGPoint {
+        item.toWorld(CGPoint(x: item.frame.maxX, y: item.frame.maxY))
+    }
+
+    private func rotateHandleCenter(_ item: BoardItem) -> CGPoint {
+        let z = max(0.01, canvasView.zoomScale)
+        return item.toWorld(CGPoint(x: item.frame.midX, y: item.frame.minY - 40 / z))
+    }
+
+    private func isNear(_ p: CGPoint, _ c: CGPoint) -> Bool {
+        let z = max(0.01, canvasView.zoomScale)
+        return hypot(p.x - c.x, p.y - c.y) <= 30 / z
+    }
+
+    private func positionHandle(_ handle: UIView, at c: CGPoint, zoom z: CGFloat) {
+        let s = 22 / z
+        handle.bounds = CGRect(x: 0, y: 0, width: s, height: s)
+        handle.center = c
+        handle.layer.cornerRadius = s / 2
+        handle.layer.borderWidth = 2 / z
+    }
+
     private func updateSelectionOverlay() {
         guard let item = selectedItem, !model.isViewing else {
             selectionView.isHidden = true
             handleView.isHidden = true
+            rotateHandleView.isHidden = true
             return
         }
         let z = max(0.01, canvasView.zoomScale)
-        let isLocked = item.locked ?? false
+        let isLocked = item.isLocked
         selectionView.isHidden = false
         handleView.isHidden = isLocked
+        rotateHandleView.isHidden = isLocked
         selectionView.layer.borderColor = (isLocked ? UIColor.systemOrange : UIColor.systemBlue).cgColor
-        selectionView.frame = item.frame.insetBy(dx: -3 / z, dy: -3 / z)
         selectionView.layer.borderWidth = 2 / z
-        let s = 22 / z
-        handleView.frame = CGRect(x: item.frame.maxX - s / 2, y: item.frame.maxY - s / 2, width: s, height: s)
-        handleView.layer.cornerRadius = s / 2
-        handleView.layer.borderWidth = 2 / z
+
+        // 枠は部品と同じ角度に回す
+        selectionView.transform = .identity
+        selectionView.bounds = CGRect(x: 0, y: 0, width: item.frame.width + 6 / z, height: item.frame.height + 6 / z)
+        selectionView.center = item.centerPoint
+        selectionView.transform = CGAffineTransform(rotationAngle: item.angle)
+
+        positionHandle(handleView, at: resizeHandleCenter(item), zoom: z)
+        positionHandle(rotateHandleView, at: rotateHandleCenter(item), zoom: z)
+
         contentView.bringSubviewToFront(selectionView)
         contentView.bringSubviewToFront(handleView)
+        contentView.bringSubviewToFront(rotateHandleView)
     }
 
-    private func handleRect(for frame: CGRect) -> CGRect {
-        let s = 52 / max(0.01, canvasView.zoomScale)
-        return CGRect(x: frame.maxX - s / 2, y: frame.maxY - s / 2, width: s, height: s)
-    }
 
     private func hitItem(at p: CGPoint, includeLocked: Bool = true) -> BoardItem? {
         let slop = 8 / max(0.01, canvasView.zoomScale)
         for item in data.items.reversed() {
-            if !includeLocked && (item.locked ?? false) {
+            if !includeLocked && item.isLocked {
                 continue
             }
-            if item.frame.insetBy(dx: -slop, dy: -slop).contains(p) {
+            // 回転している部品は、回転前の座標に直してから当たり判定する
+            if item.frame.insetBy(dx: -slop, dy: -slop).contains(item.toLocal(p)) {
                 return item
             }
         }
@@ -1837,11 +2243,17 @@ final class BoardViewController: UIViewController,
         let t = itemPan.translation(in: contentView)
         let start = CGPoint(x: p.x - t.x, y: p.y - t.y)
 
-        if let sel = selectedItem, !(sel.locked ?? false), handleRect(for: sel.frame).contains(start) {
-            dragMode = .resize
-            return true
+        if let sel = selectedItem, !sel.isLocked {
+            if isNear(start, rotateHandleCenter(sel)) {
+                dragMode = .rotate
+                return true
+            }
+            if isNear(start, resizeHandleCenter(sel)) {
+                dragMode = .resize
+                return true
+            }
         }
-        // ロック中の部品（下絵など）はつかまない。その上では普通にスクロールできる
+        // ロック中の部品はつかまない。その上では普通にスクロールできる
         if let hit = hitItem(at: start, includeLocked: false) {
             select(hit.id)
             dragMode = .move
@@ -1856,33 +2268,56 @@ final class BoardViewController: UIViewController,
         case .began:
             guard let item = selectedItem else { return }
             dragStartFrame = item.frame
+            dragStartRotation = item.angle
             dragBefore = data
         case .changed:
             guard let id = selectedID, let index = data.items.firstIndex(where: { $0.id == id }) else { return }
             let t = g.translation(in: contentView)
-            var f = dragStartFrame
+            let w0 = dragStartFrame.width
+            let h0 = dragStartFrame.height
+            let c0 = CGPoint(x: dragStartFrame.midX, y: dragStartFrame.midY)
+
             if dragMode == .move {
+                var f = dragStartFrame
                 f.origin.x += t.x
                 f.origin.y += t.y
+                data.items[index].frame = f
             } else if dragMode == .resize {
+                // 指の動きを、回転前の向きに直してから幅と高さに反映する
+                let a = dragStartRotation
+                let d = BoardGeometry.rotateVector(t, by: -a)
+                var newW = max(40, w0 + d.x)
+                var newH = max(20, h0 + d.y)
                 let kind = data.items[index].kind
-                if (kind == .image || kind == .pdf) && dragStartFrame.width > 0 && dragStartFrame.height > 0 {
-                    // 写真とPDFは縦横比を保つ
-                    let sx = (dragStartFrame.width + t.x) / dragStartFrame.width
-                    let sy = (dragStartFrame.height + t.y) / dragStartFrame.height
-                    let s = max(max(sx, sy), 40 / dragStartFrame.width)
-                    f.size.width = dragStartFrame.width * s
-                    f.size.height = dragStartFrame.height * s
-                } else {
-                    f.size.width = max(40, dragStartFrame.width + t.x)
-                    f.size.height = max(20, dragStartFrame.height + t.y)
+                let keepAspect = (kind == .image || kind == .pdf) && !(data.items[index].freeAspect ?? false)
+                if keepAspect && w0 > 0 && h0 > 0 {
+                    let s = max(max((w0 + d.x) / w0, (h0 + d.y) / h0), 40 / w0)
+                    newW = w0 * s
+                    newH = h0 * s
                 }
+                // 左上の角が動かないように中心を求め直す
+                let topLeft = BoardGeometry.rotate(CGPoint(x: dragStartFrame.minX, y: dragStartFrame.minY), around: c0, by: a)
+                let half = BoardGeometry.rotateVector(CGPoint(x: newW / 2, y: newH / 2), by: a)
+                let nc = CGPoint(x: topLeft.x + half.x, y: topLeft.y + half.y)
+                data.items[index].frame = CGRect(x: nc.x - newW / 2, y: nc.y - newH / 2, width: newW, height: newH)
+            } else if dragMode == .rotate {
+                let p = g.location(in: contentView)
+                var a = atan2(p.y - c0.y, p.x - c0.x) + CGFloat.pi / 2
+                // 90度刻みの近くでは吸い付かせる
+                let quarter = CGFloat.pi / 2
+                let snapped = (a / quarter).rounded() * quarter
+                if abs(a - snapped) < 0.06 {
+                    a = snapped
+                }
+                a = BoardGeometry.normalizeAngle(a)
+                data.items[index].rotation = abs(a) < 0.0001 ? nil : a
             }
-            data.items[index].frame = f
+
+            let updated = data.items[index]
             if let v = itemViews[id] {
-                v.frame = f
+                place(v, for: updated)
             } else if let p = pdfViews[id] {
-                p.frame = f
+                place(p, for: updated)
             }
             updateSelectionOverlay()
             updateConnectors()
@@ -2038,13 +2473,8 @@ final class BoardViewController: UIViewController,
         insert(item)
     }
 
-    func pickPDF() {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.pdf], asCopy: true)
-        picker.delegate = self
-        present(picker, animated: true)
-    }
 
-    /// PDF を下絵として配置する（1ページ = 1部品、ロック状態、いちばん下の層）
+    /// PDF を読み込む（1ページ = 1部品。写真と同じように動かせる）
     private func addPDF(from url: URL) {
         guard let id = boardID else { return }
         let name = UUID().uuidString + ".pdf"
@@ -2074,7 +2504,6 @@ final class BoardViewController: UIViewController,
             var item = BoardItem(kind: .pdf, frame: CGRect(x: c.x - box.width / 2, y: y, width: box.width, height: box.height))
             item.fileRef = name
             item.page = i
-            item.locked = true
             item.displayName = url.lastPathComponent
             newItems.append(item)
             if let a = area {
@@ -2089,19 +2518,24 @@ final class BoardViewController: UIViewController,
             return
         }
         mutate { d in
-            d.items.insert(contentsOf: newItems, at: 0)
+            d.items.append(contentsOf: newItems)
         }
-        select(nil)
+        select(newItems[0].id)
 
-        // 読み込んだ下絵の全体が見えるように表示を合わせる
+        // 画面に収まらない大きさなら、全体が見えるように表示を合わせる
         let fit = placed.insetBy(dx: -60, dy: -60)
-        let z = min(canvasView.bounds.width / fit.width, canvasView.bounds.height / fit.height, 1.0)
-        setZoom(z, center: CGPoint(x: fit.midX, y: fit.midY))
+        let z = canvasView.zoomScale
+        if fit.width * z > canvasView.bounds.width || fit.height * z > canvasView.bounds.height {
+            let target = min(canvasView.bounds.width / fit.width, canvasView.bounds.height / fit.height)
+            setZoom(target, center: CGPoint(x: fit.midX, y: fit.midY))
+        }
 
         if doc.numberOfPages > count {
-            setHint("PDFの先頭\(count)ページを下絵として配置しました（ロック中）")
+            setHint("PDFの先頭\(count)ページを読み込みました")
+        } else if count > 1 {
+            setHint("PDFを\(count)ページ読み込みました（1ページが1つの部品です）")
         } else {
-            setHint("PDFを下絵として配置しました（ロック中）。タップして「ロック解除」で動かせます")
+            setHint("PDFを読み込みました")
         }
     }
 
@@ -2157,17 +2591,181 @@ final class BoardViewController: UIViewController,
         }
     }
 
-    func reorderSelection(toFront: Bool) {
+    /// 重なり順を変える（最前面・一つ前・一つ後ろ・最背面）
+    func reorderSelection(_ op: ZOrderOp) {
+        guard let id = selectedID else { return }
+        mutate { d in
+            guard let i = d.items.firstIndex(where: { $0.id == id }) else { return }
+            switch op {
+            case .front:
+                let item = d.items.remove(at: i)
+                d.items.append(item)
+            case .back:
+                let item = d.items.remove(at: i)
+                d.items.insert(item, at: 0)
+            case .forward:
+                if i < d.items.count - 1 {
+                    d.items.swapAt(i, i + 1)
+                }
+            case .backward:
+                if i > 0 {
+                    d.items.swapAt(i, i - 1)
+                }
+            }
+        }
+    }
+
+    func copySelection() {
+        guard let item = selectedItem else { return }
+        BoardViewController.clipboardItems = [item]
+        BoardViewController.clipboardBoard = boardID
+        setHint("コピーしました")
+    }
+
+    func cutSelection() {
+        guard let item = selectedItem else { return }
+        BoardViewController.clipboardItems = [item]
+        BoardViewController.clipboardBoard = boardID
+        deleteSelection()
+        setHint("カットしました")
+    }
+
+    /// アプリ内でコピーした部品を貼る。無ければ、他のアプリでコピーした画像や文字を貼る
+    func pasteClipboard() {
+        guard let board = boardID else { return }
+        if let source = BoardViewController.clipboardItems.first {
+            var item = source
+            item.id = UUID()
+            item.locked = nil
+            if let ref = item.fileRef {
+                // 別のボードからの貼り付けなら、写真やPDFの実体もこちらへ写す
+                if let from = BoardViewController.clipboardBoard, from != board {
+                    let src = BoardStore.fileURL(ref, board: from)
+                    let dst = BoardStore.fileURL(ref, board: board)
+                    if !FileManager.default.fileExists(atPath: dst.path) {
+                        try? FileManager.default.copyItem(at: src, to: dst)
+                    }
+                }
+                if item.kind == .image && images[ref] == nil {
+                    images[ref] = UIImage(contentsOfFile: BoardStore.fileURL(ref, board: board).path)
+                }
+            }
+            insert(item)
+            return
+        }
+        let pasteboard = UIPasteboard.general
+        if pasteboard.hasImages, let image = pasteboard.image {
+            addImage(image)
+            return
+        }
+        if pasteboard.hasStrings, let text = pasteboard.string, !text.isEmpty {
+            var item = BoardItem(kind: .text, frame: CGRect(x: 0, y: 0, width: 360, height: 120))
+            item.fontSize = 24
+            item.text = text
+            insert(item)
+            return
+        }
+        setHint("貼り付けるものがありません")
+    }
+
+    func rotateSelection(byDegrees degrees: CGFloat) {
         guard let id = selectedID else { return }
         mutate { d in
             if let i = d.items.firstIndex(where: { $0.id == id }) {
-                let item = d.items.remove(at: i)
-                if toFront {
-                    d.items.append(item)
+                let a = BoardGeometry.normalizeAngle(d.items[i].angle + degrees * CGFloat.pi / 180)
+                d.items[i].rotation = abs(a) < 0.0001 ? nil : a
+            }
+        }
+    }
+
+    func resetRotation() {
+        guard let id = selectedID else { return }
+        mutate { d in
+            if let i = d.items.firstIndex(where: { $0.id == id }) {
+                d.items[i].rotation = nil
+            }
+        }
+    }
+
+    func flipSelection(horizontal: Bool) {
+        guard let id = selectedID else { return }
+        mutate { d in
+            if let i = d.items.firstIndex(where: { $0.id == id }) {
+                if horizontal {
+                    d.items[i].flipH = (d.items[i].flipH ?? false) ? nil : true
                 } else {
-                    d.items.insert(item, at: 0)
+                    d.items[i].flipV = (d.items[i].flipV ?? false) ? nil : true
                 }
             }
+        }
+    }
+
+    func toggleFreeAspect() {
+        guard let id = selectedID else { return }
+        mutate { d in
+            if let i = d.items.firstIndex(where: { $0.id == id }) {
+                d.items[i].freeAspect = (d.items[i].freeAspect ?? false) ? nil : true
+            }
+        }
+    }
+
+    func cropSelection() {
+        guard let item = selectedItem,
+              item.kind == .image || item.kind == .pdf,
+              let ref = item.fileRef,
+              let board = boardID else {
+            return
+        }
+        var source: UIImage?
+        if item.kind == .image {
+            source = images[ref]
+        } else {
+            source = PDFStore.shared.raster(ref: ref, board: board, index: item.page ?? 0)
+        }
+        guard let image = source else {
+            setHint("この部品はトリミングできません")
+            return
+        }
+        let id = item.id
+        let editor = CropController(image: image, crop: item.cropRect)
+        editor.onDone = { [weak self] newCrop in
+            self?.applyCrop(newCrop, to: id)
+        }
+        let nav = UINavigationController(rootViewController: editor)
+        nav.modalPresentationStyle = .fullScreen
+        present(nav, animated: true)
+    }
+
+    func resetCrop() {
+        guard let id = selectedID else { return }
+        applyCrop(CGRect(x: 0, y: 0, width: 1, height: 1), to: id)
+    }
+
+    /// 切り抜き範囲を変える。残す部分が原稿上で動かないよう、枠の位置と大きさも合わせて直す
+    private func applyCrop(_ newCrop: CGRect, to id: UUID) {
+        mutate { d in
+            guard let i = d.items.firstIndex(where: { $0.id == id }) else { return }
+            let item = d.items[i]
+            let old = item.cropRect
+            let fullW = item.frame.width / old.width
+            let fullH = item.frame.height / old.height
+            let fullX = item.frame.minX - old.minX * fullW
+            let fullY = item.frame.minY - old.minY * fullH
+            let local = CGRect(
+                x: fullX + newCrop.minX * fullW,
+                y: fullY + newCrop.minY * fullH,
+                width: newCrop.width * fullW,
+                height: newCrop.height * fullH
+            )
+            let center = item.toWorld(CGPoint(x: local.midX, y: local.midY))
+            d.items[i].frame = CGRect(
+                x: center.x - local.width / 2,
+                y: center.y - local.height / 2,
+                width: local.width,
+                height: local.height
+            )
+            let isFull = newCrop.minX < 0.001 && newCrop.minY < 0.001 && newCrop.width > 0.999 && newCrop.height > 0.999
+            d.items[i].crop = isFull ? nil : newCrop
         }
     }
 
@@ -2251,9 +2849,9 @@ final class BoardViewController: UIViewController,
         }
         for item in data.items {
             if let r = result {
-                result = r.union(item.frame)
+                result = r.union(item.visualBounds)
             } else {
-                result = item.frame
+                result = item.visualBounds
             }
         }
         return result
@@ -2408,6 +3006,9 @@ final class BoardViewController: UIViewController,
         guard didInitialLayout, !loupe.isHidden else { return }
         guard loupe.bounds.width > 0, loupe.bounds.height > 0 else { return }
 
+        loupeGeneration += 1
+        fineWorkItem?.cancel()
+
         // 描画中に次の要求が来たら、終わってから最新の状態で1回だけ描き直す
         if isRendering {
             needsRender = true
@@ -2415,6 +3016,7 @@ final class BoardViewController: UIViewController,
         }
         isRendering = true
 
+        let generation = loupeGeneration
         let drawing = canvasView.drawing
         let snapshot = data
         let imageSnapshot = images
@@ -2439,16 +3041,18 @@ final class BoardViewController: UIViewController,
         )
         let screenScale = view.window?.screen.scale ?? 2.0
         let renderScale = total * screenScale
+        let hasPDF = snapshot.items.contains { $0.kind == .pdf && $0.visualBounds.intersects(rect) }
 
         renderQueue.async { [weak self] in
-            // 線も文字も図形もデータから描き直すので、拡大してもぼやけない
+            // まずは軽い表示（PDFは画像で描く）。動かしている間はこれだけ
             let image = BoardRenderer.image(
                 rect: rect,
                 scale: renderScale,
                 drawing: drawing,
                 data: snapshot,
                 images: imageSnapshot,
-                board: boardSnapshot
+                board: boardSnapshot,
+                fastPDF: true
             )
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -2457,9 +3061,51 @@ final class BoardViewController: UIViewController,
                 if self.needsRender {
                     self.needsRender = false
                     self.scheduleLoupeUpdate()
+                } else if hasPDF && generation == self.loupeGeneration {
+                    self.scheduleFineLoupe(
+                        rect: rect,
+                        scale: renderScale,
+                        drawing: drawing,
+                        data: snapshot,
+                        images: imageSnapshot,
+                        board: boardSnapshot,
+                        generation: generation
+                    )
                 }
             }
         }
+    }
+
+    /// 動きが止まってから、PDFを線データのままくっきり描き直す
+    private func scheduleFineLoupe(
+        rect: CGRect,
+        scale: CGFloat,
+        drawing: PKDrawing,
+        data: BoardData,
+        images: [String: UIImage],
+        board: UUID?,
+        generation: Int
+    ) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, generation == self.loupeGeneration else { return }
+            self.fineQueue.async { [weak self] in
+                let image = BoardRenderer.image(
+                    rect: rect,
+                    scale: scale,
+                    drawing: drawing,
+                    data: data,
+                    images: images,
+                    board: board,
+                    fastPDF: false
+                )
+                DispatchQueue.main.async {
+                    guard let self = self, generation == self.loupeGeneration else { return }
+                    self.loupe.imageView.image = image
+                }
+            }
+        }
+        fineWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
     // MARK: PKCanvasViewDelegate / UIScrollViewDelegate
