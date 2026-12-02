@@ -1,0 +1,2600 @@
+import SwiftUI
+import PencilKit
+import PhotosUI
+import QuickLook
+import UniformTypeIdentifiers
+import Combine
+
+// ============================================================
+// 閲覧モード付きボード 第3版
+// ・第2版の全機能
+// ・PDFを下絵として読み込み（拡大してもくっきり）
+// ・キャンバスを 40000×40000 に拡大（旧データは自動で中央へ移動）
+// ・部品のロック、写真とPDFは縦横比を保って拡大縮小
+// ・描画 / 閲覧モード、長方形の拡大窓（1〜5倍）
+// ・テキスト、図形、付箋、表、写真、ファイル添付、コネクタ線
+// ・複数ボード、ボード名変更、シーン、拡大率、ドット方眼
+// ・取り消し / やり直し、PNG / PDF 書き出し
+// ============================================================
+
+// MARK: - データ
+
+enum ItemKind: String, Codable {
+    case text, shape, sticky, image, table, file, pdf
+}
+
+enum ShapeKind: String, Codable, CaseIterable {
+    case rectangle, roundedRect, ellipse, triangle, diamond, star, line, arrow
+
+    var label: String {
+        switch self {
+        case .rectangle: return "四角形"
+        case .roundedRect: return "角丸四角形"
+        case .ellipse: return "円・楕円"
+        case .triangle: return "三角形"
+        case .diamond: return "ひし形"
+        case .star: return "星"
+        case .line: return "線"
+        case .arrow: return "矢印"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .rectangle: return "rectangle"
+        case .roundedRect: return "app"
+        case .ellipse: return "circle"
+        case .triangle: return "triangle"
+        case .diamond: return "diamond"
+        case .star: return "star"
+        case .line: return "minus"
+        case .arrow: return "arrow.right"
+        }
+    }
+}
+
+struct BoardItem: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var kind: ItemKind
+    var frame: CGRect
+    var text: String = ""
+    var fontSize: CGFloat = 24
+    var colorHex: String = "1C1C1E"
+    var shape: ShapeKind = .rectangle
+    var fileRef: String? = nil
+    var displayName: String? = nil
+    var rows: Int = 3
+    var cols: Int = 3
+    var cells: [String] = []
+    // ここから下は第3版で追加。古い保存データに無いので必ず Optional にする
+    var page: Int? = nil
+    var locked: Bool? = nil
+}
+
+struct BoardConnector: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var from: UUID
+    var to: UUID
+}
+
+struct BoardScene: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var center: CGPoint
+    var zoom: CGFloat
+}
+
+struct BoardData: Codable, Equatable {
+    var items: [BoardItem] = []
+    var connectors: [BoardConnector] = []
+    var scenes: [BoardScene] = []
+    var showGrid: Bool = true
+    // 第3版で追加。nil のボードは旧キャンバス（6000×6000）の座標
+    var canvasVersion: Int? = nil
+}
+
+struct BoardMeta: Codable, Identifiable, Equatable {
+    var id: UUID
+    var name: String
+    var modified: Date
+}
+
+struct PaletteColor: Identifiable {
+    let name: String
+    let hex: String
+    var id: String { hex }
+}
+
+let boardPalette: [PaletteColor] = [
+    PaletteColor(name: "黒", hex: "1C1C1E"),
+    PaletteColor(name: "グレー", hex: "8E8E93"),
+    PaletteColor(name: "赤", hex: "FF3B30"),
+    PaletteColor(name: "オレンジ", hex: "FF9500"),
+    PaletteColor(name: "黄", hex: "FFE66D"),
+    PaletteColor(name: "緑", hex: "34C759"),
+    PaletteColor(name: "青", hex: "007AFF"),
+    PaletteColor(name: "紫", hex: "AF52DE"),
+    PaletteColor(name: "白", hex: "FFFFFF")
+]
+
+extension UIColor {
+    convenience init(hex: String) {
+        let v = UInt64(hex, radix: 16) ?? 0
+        self.init(
+            red: CGFloat((v >> 16) & 0xFF) / 255,
+            green: CGFloat((v >> 8) & 0xFF) / 255,
+            blue: CGFloat(v & 0xFF) / 255,
+            alpha: 1
+        )
+    }
+
+    /// この色の上に載せても読める文字色
+    var contrastingText: UIColor {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        getRed(&r, green: &g, blue: &b, alpha: &a)
+        let l = 0.299 * r + 0.587 * g + 0.114 * b
+        return l > 0.6 ? UIColor(white: 0.1, alpha: 1) : UIColor.white
+    }
+}
+
+// MARK: - 保存
+
+enum BoardStore {
+    static var docs: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    static var root: URL {
+        let url = docs.appendingPathComponent("Boards", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static func dir(_ id: UUID) -> URL {
+        let url = root.appendingPathComponent(id.uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static func fileURL(_ name: String, board: UUID) -> URL {
+        dir(board).appendingPathComponent(name)
+    }
+
+    static func loadIndex() -> [BoardMeta] {
+        let url = root.appendingPathComponent("index.json")
+        guard let d = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([BoardMeta].self, from: d) else {
+            return []
+        }
+        return list
+    }
+
+    static func saveIndex(_ list: [BoardMeta]) {
+        let url = root.appendingPathComponent("index.json")
+        if let d = try? JSONEncoder().encode(list) {
+            try? d.write(to: url, options: .atomic)
+        }
+    }
+
+    static func loadData(_ id: UUID) -> BoardData {
+        let url = fileURL("board.json", board: id)
+        guard let d = try? Data(contentsOf: url) else {
+            return BoardData()
+        }
+        guard let data = try? JSONDecoder().decode(BoardData.self, from: d) else {
+            // 読めなかった場合は上書きで失わないよう、控えを残しておく
+            let backup = fileURL("board-backup-\(Int(Date().timeIntervalSince1970)).json", board: id)
+            try? d.write(to: backup, options: .atomic)
+            return BoardData()
+        }
+        return data
+    }
+
+    static func saveData(_ data: BoardData, id: UUID) {
+        if let d = try? JSONEncoder().encode(data) {
+            try? d.write(to: fileURL("board.json", board: id), options: .atomic)
+        }
+    }
+
+    static func loadDrawing(_ id: UUID) -> PKDrawing {
+        let url = fileURL("drawing.data", board: id)
+        guard let d = try? Data(contentsOf: url),
+              let drawing = try? PKDrawing(data: d) else {
+            return PKDrawing()
+        }
+        return drawing
+    }
+
+    static func saveDrawing(_ drawing: PKDrawing, id: UUID) {
+        try? drawing.dataRepresentation().write(to: fileURL("drawing.data", board: id), options: .atomic)
+    }
+
+    static func deleteBoard(_ id: UUID) {
+        try? FileManager.default.removeItem(at: root.appendingPathComponent(id.uuidString, isDirectory: true))
+    }
+}
+
+// MARK: - PDF の読み込み置き場
+
+final class PDFStore {
+    static let shared = PDFStore()
+
+    private var docs: [String: CGPDFDocument] = [:]
+    private let lock = NSLock()
+
+    func page(ref: String, board: UUID, index: Int) -> CGPDFPage? {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = board.uuidString + "/" + ref
+        var doc = docs[key]
+        if doc == nil {
+            doc = CGPDFDocument(BoardStore.fileURL(ref, board: board) as CFURL)
+            if let loaded = doc {
+                docs[key] = loaded
+            }
+        }
+        return doc?.page(at: index + 1)
+    }
+}
+
+// MARK: - 描画ルーチン（画面・拡大窓・書き出しで共通）
+
+enum ItemRenderer {
+
+    /// PDF の1ページを rect いっぱいに描く（座標は左上原点）
+    static func drawPDF(_ page: CGPDFPage, in rect: CGRect, ctx: CGContext) {
+        let box = page.getBoxRect(.cropBox)
+        guard box.width > 0, box.height > 0, rect.width > 0, rect.height > 0 else { return }
+        ctx.saveGState()
+        ctx.translateBy(x: rect.minX, y: rect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.scaleBy(x: rect.width / box.width, y: rect.height / box.height)
+        ctx.translateBy(x: -box.minX, y: -box.minY)
+        ctx.drawPDFPage(page)
+        ctx.restoreGState()
+    }
+
+    static func normalizedCells(_ item: BoardItem) -> [String] {
+        let n = max(1, item.rows) * max(1, item.cols)
+        var c = item.cells
+        if c.count < n {
+            c.append(contentsOf: Array(repeating: "", count: n - c.count))
+        }
+        if c.count > n {
+            c = Array(c.prefix(n))
+        }
+        return c
+    }
+
+    static func shapePath(_ kind: ShapeKind, in r: CGRect) -> UIBezierPath {
+        let p = UIBezierPath()
+        switch kind {
+        case .rectangle:
+            return UIBezierPath(rect: r)
+        case .roundedRect:
+            return UIBezierPath(roundedRect: r, cornerRadius: min(r.width, r.height) * 0.2)
+        case .ellipse:
+            return UIBezierPath(ovalIn: r)
+        case .triangle:
+            p.move(to: CGPoint(x: r.midX, y: r.minY))
+            p.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+            p.addLine(to: CGPoint(x: r.minX, y: r.maxY))
+            p.close()
+        case .diamond:
+            p.move(to: CGPoint(x: r.midX, y: r.minY))
+            p.addLine(to: CGPoint(x: r.maxX, y: r.midY))
+            p.addLine(to: CGPoint(x: r.midX, y: r.maxY))
+            p.addLine(to: CGPoint(x: r.minX, y: r.midY))
+            p.close()
+        case .star:
+            let cx = r.midX
+            let cy = r.midY
+            let rx = r.width / 2
+            let ry = r.height / 2
+            for i in 0..<10 {
+                let angle = -CGFloat.pi / 2 + CGFloat(i) * CGFloat.pi / 5
+                let k: CGFloat = (i % 2 == 0) ? 1.0 : 0.42
+                let pt = CGPoint(x: cx + cos(angle) * rx * k, y: cy + sin(angle) * ry * k)
+                if i == 0 {
+                    p.move(to: pt)
+                } else {
+                    p.addLine(to: pt)
+                }
+            }
+            p.close()
+        case .line:
+            p.move(to: CGPoint(x: r.minX, y: r.midY))
+            p.addLine(to: CGPoint(x: r.maxX, y: r.midY))
+        case .arrow:
+            let h = max(6, min(r.height / 2 - 2, 16))
+            p.move(to: CGPoint(x: r.minX, y: r.midY))
+            p.addLine(to: CGPoint(x: r.maxX, y: r.midY))
+            p.move(to: CGPoint(x: r.maxX - h * 1.2, y: r.midY - h))
+            p.addLine(to: CGPoint(x: r.maxX, y: r.midY))
+            p.addLine(to: CGPoint(x: r.maxX - h * 1.2, y: r.midY + h))
+        }
+        return p
+    }
+
+    static func drawText(_ text: String, in rect: CGRect, size: CGFloat, color: UIColor, centered: Bool) {
+        guard !text.isEmpty, rect.width > 1, rect.height > 1 else { return }
+        let para = NSMutableParagraphStyle()
+        para.alignment = centered ? .center : .left
+        para.lineBreakMode = .byWordWrapping
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: size),
+            .foregroundColor: color,
+            .paragraphStyle: para
+        ]
+        let str = NSAttributedString(string: text, attributes: attrs)
+        var target = rect
+        if centered {
+            let measured = str.boundingRect(
+                with: CGSize(width: rect.width, height: CGFloat.greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                context: nil
+            )
+            let h = ceil(measured.height)
+            if h < rect.height {
+                target = CGRect(x: rect.minX, y: rect.minY + (rect.height - h) / 2, width: rect.width, height: h)
+            }
+        }
+        str.draw(
+            with: target,
+            options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
+            context: nil
+        )
+    }
+
+    static func draw(_ item: BoardItem, in rect: CGRect, image: UIImage?, board: UUID?) {
+        let color = UIColor(hex: item.colorHex)
+        switch item.kind {
+        case .text:
+            if item.text.isEmpty {
+                drawText("テキスト", in: rect.insetBy(dx: 6, dy: 4), size: item.fontSize, color: UIColor.lightGray, centered: false)
+            } else {
+                drawText(item.text, in: rect.insetBy(dx: 6, dy: 4), size: item.fontSize, color: color, centered: false)
+            }
+
+        case .sticky:
+            let path = UIBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), cornerRadius: 4)
+            color.setFill()
+            path.fill()
+            UIColor(white: 0, alpha: 0.12).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+            drawText(item.text, in: rect.insetBy(dx: 10, dy: 10), size: item.fontSize, color: color.contrastingText, centered: true)
+
+        case .shape:
+            let inner = rect.insetBy(dx: 3, dy: 3)
+            let path = shapePath(item.shape, in: inner)
+            if item.shape == .line || item.shape == .arrow {
+                color.setStroke()
+                path.lineWidth = 4
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                path.stroke()
+            } else {
+                color.setFill()
+                path.fill()
+                drawText(item.text, in: inner.insetBy(dx: 8, dy: 8), size: item.fontSize, color: color.contrastingText, centered: true)
+            }
+
+        case .image:
+            if let image = image, image.size.width > 0, image.size.height > 0 {
+                let s = min(rect.width / image.size.width, rect.height / image.size.height)
+                let w = image.size.width * s
+                let h = image.size.height * s
+                image.draw(in: CGRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h))
+            } else {
+                UIColor(white: 0.9, alpha: 1).setFill()
+                UIBezierPath(rect: rect).fill()
+                drawText("画像", in: rect, size: 16, color: UIColor.gray, centered: true)
+            }
+
+        case .pdf:
+            UIColor.white.setFill()
+            UIBezierPath(rect: rect).fill()
+            if let ref = item.fileRef,
+               let board = board,
+               let page = PDFStore.shared.page(ref: ref, board: board, index: item.page ?? 0),
+               let ctx = UIGraphicsGetCurrentContext() {
+                drawPDF(page, in: rect, ctx: ctx)
+            } else {
+                drawText("PDF", in: rect, size: 16, color: UIColor.gray, centered: true)
+            }
+
+        case .table:
+            let rows = max(1, item.rows)
+            let cols = max(1, item.cols)
+            let cells = normalizedCells(item)
+            UIColor.white.setFill()
+            UIBezierPath(rect: rect).fill()
+            let cw = rect.width / CGFloat(cols)
+            let ch = rect.height / CGFloat(rows)
+            for r in 0..<rows {
+                for c in 0..<cols {
+                    let cell = CGRect(x: rect.minX + CGFloat(c) * cw, y: rect.minY + CGFloat(r) * ch, width: cw, height: ch)
+                    drawText(cells[r * cols + c], in: cell.insetBy(dx: 4, dy: 2), size: item.fontSize, color: color, centered: true)
+                }
+            }
+            let lines = UIBezierPath()
+            for r in 0...rows {
+                let y = rect.minY + CGFloat(r) * ch
+                lines.move(to: CGPoint(x: rect.minX, y: y))
+                lines.addLine(to: CGPoint(x: rect.maxX, y: y))
+            }
+            for c in 0...cols {
+                let x = rect.minX + CGFloat(c) * cw
+                lines.move(to: CGPoint(x: x, y: rect.minY))
+                lines.addLine(to: CGPoint(x: x, y: rect.maxY))
+            }
+            UIColor(white: 0.45, alpha: 1).setStroke()
+            lines.lineWidth = 1
+            lines.stroke()
+
+        case .file:
+            let path = UIBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), cornerRadius: 10)
+            UIColor(white: 0.95, alpha: 1).setFill()
+            path.fill()
+            UIColor(white: 0.7, alpha: 1).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+            let iconSide = min(rect.height * 0.45, rect.width * 0.45)
+            let iconRect = CGRect(x: rect.midX - iconSide / 2, y: rect.minY + rect.height * 0.12, width: iconSide, height: iconSide)
+            if let icon = UIImage(systemName: "doc.fill")?.withTintColor(UIColor.systemBlue, renderingMode: .alwaysOriginal) {
+                icon.draw(in: iconRect)
+            }
+            let nameRect = CGRect(x: rect.minX + 6, y: iconRect.maxY + 4, width: rect.width - 12, height: rect.maxY - iconRect.maxY - 8)
+            drawText(item.displayName ?? "ファイル", in: nameRect, size: 13, color: UIColor.darkGray, centered: true)
+        }
+    }
+}
+
+enum BoardRenderer {
+
+    static let gridSpacing: CGFloat = 40
+
+    static func edgePoint(_ rect: CGRect, toward p: CGPoint) -> CGPoint {
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        let dx = p.x - c.x
+        let dy = p.y - c.y
+        if abs(dx) < 0.001 && abs(dy) < 0.001 {
+            return c
+        }
+        let sx = abs(dx) < 0.001 ? CGFloat.greatestFiniteMagnitude : (rect.width / 2) / abs(dx)
+        let sy = abs(dy) < 0.001 ? CGFloat.greatestFiniteMagnitude : (rect.height / 2) / abs(dy)
+        let s = min(sx, sy, 1)
+        return CGPoint(x: c.x + dx * s, y: c.y + dy * s)
+    }
+
+    static func connectorPath(_ data: BoardData) -> UIBezierPath {
+        let path = UIBezierPath()
+        for con in data.connectors {
+            guard let a = data.items.first(where: { $0.id == con.from }),
+                  let b = data.items.first(where: { $0.id == con.to }) else {
+                continue
+            }
+            let ca = CGPoint(x: a.frame.midX, y: a.frame.midY)
+            let cb = CGPoint(x: b.frame.midX, y: b.frame.midY)
+            path.move(to: edgePoint(a.frame, toward: cb))
+            path.addLine(to: edgePoint(b.frame, toward: ca))
+        }
+        return path
+    }
+
+    static func drawGrid(in rect: CGRect) {
+        let sp = gridSpacing
+        let countX = rect.width / sp
+        let countY = rect.height / sp
+        guard countX * countY < 40000 else { return }
+        UIColor(white: 0.78, alpha: 1).setFill()
+        var y = floor((rect.minY - sp / 2) / sp) * sp + sp / 2
+        while y <= rect.maxY {
+            var x = floor((rect.minX - sp / 2) / sp) * sp + sp / 2
+            while x <= rect.maxX {
+                UIBezierPath(ovalIn: CGRect(x: x - 1.5, y: y - 1.5, width: 3, height: 3)).fill()
+                x += sp
+            }
+            y += sp
+        }
+    }
+
+    static func inkImage(_ drawing: PKDrawing, rect: CGRect, scale: CGFloat) -> UIImage? {
+        guard !drawing.strokes.isEmpty, rect.width > 0, rect.height > 0 else { return nil }
+        var ink: UIImage?
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            ink = drawing.image(from: rect, scale: scale)
+        }
+        return ink
+    }
+
+    /// 呼び出し側で「原稿の座標 = 描画先の座標」になるよう変換済みであること
+    static func drawContent(in rect: CGRect, ink: UIImage?, data: BoardData, images: [String: UIImage], board: UUID?) {
+        if data.showGrid {
+            drawGrid(in: rect)
+        }
+        let cons = connectorPath(data)
+        UIColor(white: 0.4, alpha: 1).setStroke()
+        cons.lineWidth = 2
+        cons.stroke()
+        for item in data.items where item.frame.intersects(rect) {
+            var img: UIImage?
+            if let ref = item.fileRef {
+                img = images[ref]
+            }
+            ItemRenderer.draw(item, in: item.frame, image: img, board: board)
+        }
+        ink?.draw(in: rect)
+    }
+
+    static func image(rect: CGRect, scale: CGFloat, drawing: PKDrawing, data: BoardData, images: [String: UIImage], board: UUID?) -> UIImage {
+        let ink = inkImage(drawing, rect: rect, scale: scale)
+        let size = CGSize(width: max(1, rect.width * scale), height: max(1, rect.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let c = ctx.cgContext
+            c.scaleBy(x: scale, y: scale)
+            c.translateBy(x: -rect.minX, y: -rect.minY)
+            drawContent(in: rect, ink: ink, data: data, images: images, board: board)
+        }
+    }
+
+    static func pdf(rect: CGRect, drawing: PKDrawing, data: BoardData, images: [String: UIImage], board: UUID?) -> Data {
+        let ink = inkImage(drawing, rect: rect, scale: 3)
+        let page = CGRect(origin: .zero, size: rect.size)
+        let renderer = UIGraphicsPDFRenderer(bounds: page)
+        return renderer.pdfData { ctx in
+            ctx.beginPage()
+            let c = ctx.cgContext
+            c.translateBy(x: -rect.minX, y: -rect.minY)
+            drawContent(in: rect, ink: ink, data: data, images: images, board: board)
+        }
+    }
+}
+
+// MARK: - 画面全体で共有する状態
+
+final class BoardModel: ObservableObject {
+    // 画面 → 本体
+    @Published var isViewing = false
+    @Published var penOn = true
+    @Published var loupeVisible = true
+    @Published var magnification: Double = 2.0
+    @Published var showGrid = true
+    @Published var connectMode = false
+
+    // 本体 → 画面
+    @Published var boardName = ""
+    @Published var boards: [BoardMeta] = []
+    @Published var currentBoardID: UUID? = nil
+    @Published var zoomPercent = 100
+    @Published var scenes: [BoardScene] = []
+    @Published var selectedKind: ItemKind? = nil
+    @Published var selectedLocked = false
+    @Published var hint: String? = nil
+
+    weak var controller: BoardViewController?
+}
+
+// MARK: - SwiftUI 側（四隅と上部のメニュー）
+
+extension View {
+    func barStyle() -> some View {
+        self
+            .padding(6)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+struct IconLabel: View {
+    let symbol: String
+    var active: Bool = false
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 18))
+            .frame(width: 36, height: 36)
+            .foregroundColor(active ? Color.white : Color.primary)
+            .background(active ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+    }
+}
+
+struct IconButton: View {
+    let symbol: String
+    var active: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            IconLabel(symbol: symbol, active: active)
+        }
+    }
+}
+
+struct ContentView: View {
+    @StateObject private var model = BoardModel()
+    @State private var showBoards = false
+    @State private var showRename = false
+    @State private var renameText = ""
+
+    var body: some View {
+        ZStack {
+            BoardView(model: model)
+                .ignoresSafeArea()
+
+            VStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    topLeft
+                    Spacer(minLength: 0)
+                    topCenter
+                    Spacer(minLength: 0)
+                    topRight
+                }
+                if !model.isViewing && model.selectedKind != nil {
+                    SelectionBar(model: model)
+                }
+                if let hint = model.hint {
+                    Text(hint)
+                        .font(.footnote)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                Spacer(minLength: 0)
+                HStack(alignment: .bottom, spacing: 8) {
+                    bottomLeft
+                    Spacer(minLength: 0)
+                    bottomRight
+                }
+            }
+            .padding(10)
+        }
+        .sheet(isPresented: $showBoards) {
+            BoardListView(model: model, isPresented: $showBoards)
+        }
+        .alert("ボード名を変更", isPresented: $showRename) {
+            TextField("名前", text: $renameText)
+            Button("変更") {
+                model.controller?.renameBoard(renameText)
+            }
+            Button("キャンセル", role: .cancel) {}
+        }
+    }
+
+    // 左上：ボード一覧へ戻る・ボード名
+    private var topLeft: some View {
+        HStack(spacing: 4) {
+            IconButton(symbol: "chevron.left") {
+                showBoards = true
+            }
+            Button {
+                renameText = model.boardName
+                showRename = true
+            } label: {
+                Text(model.boardName.isEmpty ? "ボード" : model.boardName)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .frame(maxWidth: 180)
+                    .foregroundColor(.primary)
+            }
+            .padding(.trailing, 6)
+        }
+        .barStyle()
+    }
+
+    // 上中央：モード切替と挿入ツール
+    private var topCenter: some View {
+        HStack(spacing: 4) {
+            Picker("モード", selection: $model.isViewing) {
+                Text("描画").tag(false)
+                Text("閲覧").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 130)
+
+            if model.isViewing {
+                Toggle("拡大窓", isOn: $model.loupeVisible)
+                    .fixedSize()
+                    .padding(.leading, 8)
+                if model.loupeVisible {
+                    Slider(value: $model.magnification, in: 1...5, step: 0.1)
+                        .frame(width: 150)
+                    Text(String(format: "×%.1f", model.magnification))
+                        .monospacedDigit()
+                        .frame(width: 48)
+                }
+            } else {
+                IconButton(symbol: "pencil.tip.crop.circle", active: model.penOn) {
+                    model.penOn.toggle()
+                }
+                IconButton(symbol: "character.textbox") {
+                    model.controller?.addText()
+                }
+                Menu {
+                    ForEach(ShapeKind.allCases, id: \.self) { kind in
+                        Button {
+                            model.controller?.addShape(kind)
+                        } label: {
+                            Label(kind.label, systemImage: kind.symbol)
+                        }
+                    }
+                } label: {
+                    IconLabel(symbol: "square.on.circle")
+                }
+                IconButton(symbol: "note.text") {
+                    model.controller?.addSticky()
+                }
+                IconButton(symbol: "tablecells") {
+                    model.controller?.addTable()
+                }
+                Menu {
+                    Button {
+                        model.controller?.pickPhoto()
+                    } label: {
+                        Label("写真を選ぶ", systemImage: "photo")
+                    }
+                    Button {
+                        model.controller?.pickPDF()
+                    } label: {
+                        Label("PDFを下絵として読み込む", systemImage: "doc.richtext")
+                    }
+                    Button {
+                        model.controller?.pickFile()
+                    } label: {
+                        Label("ファイルを選ぶ", systemImage: "folder")
+                    }
+                } label: {
+                    IconLabel(symbol: "paperclip")
+                }
+            }
+        }
+        .barStyle()
+    }
+
+    // 右上：一覧・取り消し・共有・その他・新規
+    private var topRight: some View {
+        HStack(spacing: 4) {
+            IconButton(symbol: "square.stack") {
+                showBoards = true
+            }
+            IconButton(symbol: "arrow.uturn.backward") {
+                model.controller?.undo()
+            }
+            IconButton(symbol: "arrow.uturn.forward") {
+                model.controller?.redo()
+            }
+            Menu {
+                Button {
+                    model.controller?.export(pdf: false)
+                } label: {
+                    Label("画像（PNG）で書き出す", systemImage: "photo")
+                }
+                Button {
+                    model.controller?.export(pdf: true)
+                } label: {
+                    Label("PDFで書き出す", systemImage: "doc.richtext")
+                }
+            } label: {
+                IconLabel(symbol: "square.and.arrow.up")
+            }
+            Menu {
+                Button("ボード名を変更") {
+                    renameText = model.boardName
+                    showRename = true
+                }
+                Button("全体を表示") {
+                    model.controller?.zoomToFit()
+                }
+                Button(model.showGrid ? "ドット方眼を隠す" : "ドット方眼を表示") {
+                    model.showGrid.toggle()
+                }
+                Button("ボード一覧") {
+                    showBoards = true
+                }
+            } label: {
+                IconLabel(symbol: "ellipsis")
+            }
+            IconButton(symbol: "square.and.pencil") {
+                model.controller?.newBoard()
+            }
+        }
+        .barStyle()
+    }
+
+    // 左下：拡大率とシーン
+    private var bottomLeft: some View {
+        HStack(spacing: 4) {
+            Menu {
+                Button("10%") { model.controller?.setZoomPercent(10) }
+                Button("25%") { model.controller?.setZoomPercent(25) }
+                Button("50%") { model.controller?.setZoomPercent(50) }
+                Button("100%") { model.controller?.setZoomPercent(100) }
+                Button("150%") { model.controller?.setZoomPercent(150) }
+                Button("200%") { model.controller?.setZoomPercent(200) }
+                Button("400%") { model.controller?.setZoomPercent(400) }
+                Divider()
+                Button("全体を表示") { model.controller?.zoomToFit() }
+            } label: {
+                Text("\(model.zoomPercent)%")
+                    .monospacedDigit()
+                    .frame(width: 58, height: 36)
+                    .foregroundColor(.primary)
+            }
+            Divider().frame(height: 24)
+            IconButton(symbol: "chevron.left") {
+                model.controller?.stepScene(-1)
+            }
+            Menu {
+                if model.scenes.isEmpty {
+                    Text("シーンはまだありません")
+                }
+                ForEach(model.scenes) { scene in
+                    Button(scene.name) {
+                        model.controller?.goScene(scene.id)
+                    }
+                }
+                Divider()
+                Button {
+                    model.controller?.addScene()
+                } label: {
+                    Label("今の表示をシーンに追加", systemImage: "plus")
+                }
+                if !model.scenes.isEmpty {
+                    Menu("シーンを削除") {
+                        ForEach(model.scenes) { scene in
+                            Button(scene.name, role: .destructive) {
+                                model.controller?.deleteScene(scene.id)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                IconLabel(symbol: "list.bullet")
+            }
+            IconButton(symbol: "chevron.right") {
+                model.controller?.stepScene(1)
+            }
+            Divider().frame(height: 24)
+            IconButton(symbol: "star.square") {
+                model.controller?.addScene()
+            }
+        }
+        .barStyle()
+    }
+
+    // 右下：コネクタ・ドット方眼
+    private var bottomRight: some View {
+        HStack(spacing: 4) {
+            if !model.isViewing {
+                IconButton(symbol: "point.3.connected.trianglepath.dotted", active: model.connectMode) {
+                    model.connectMode.toggle()
+                }
+            }
+            IconButton(symbol: "square.grid.3x3", active: model.showGrid) {
+                model.showGrid.toggle()
+            }
+        }
+        .barStyle()
+    }
+}
+
+/// 図形や付箋を選んだときに出る操作バー
+struct SelectionBar: View {
+    @ObservedObject var model: BoardModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if model.selectedKind == .text || model.selectedKind == .sticky || model.selectedKind == .shape {
+                Button("文字を編集") {
+                    model.controller?.editSelectionText()
+                }
+            }
+            if model.selectedKind == .table {
+                Menu("表") {
+                    Button("行を追加") { model.controller?.tableOp(rowDelta: 1, colDelta: 0) }
+                    Button("行を削除") { model.controller?.tableOp(rowDelta: -1, colDelta: 0) }
+                    Button("列を追加") { model.controller?.tableOp(rowDelta: 0, colDelta: 1) }
+                    Button("列を削除") { model.controller?.tableOp(rowDelta: 0, colDelta: -1) }
+                }
+            }
+            if model.selectedKind != .image && model.selectedKind != .file && model.selectedKind != .pdf {
+                Menu("色") {
+                    ForEach(boardPalette) { c in
+                        Button(c.name) {
+                            model.controller?.setSelectionColor(c.hex)
+                        }
+                    }
+                }
+                Button("A−") {
+                    model.controller?.changeFontSize(-4)
+                }
+                Button("A＋") {
+                    model.controller?.changeFontSize(4)
+                }
+            }
+            Menu("重なり") {
+                Button("最前面へ") { model.controller?.reorderSelection(toFront: true) }
+                Button("最背面へ") { model.controller?.reorderSelection(toFront: false) }
+            }
+            Button(model.selectedLocked ? "ロック解除" : "ロック") {
+                model.controller?.toggleLockSelection()
+            }
+            Button("複製") {
+                model.controller?.duplicateSelection()
+            }
+            Button("接続を解除") {
+                model.controller?.disconnectSelection()
+            }
+            Button("削除", role: .destructive) {
+                model.controller?.deleteSelection()
+            }
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+    }
+}
+
+struct BoardListView: View {
+    @ObservedObject var model: BoardModel
+    @Binding var isPresented: Bool
+
+    var body: some View {
+        NavigationView {
+            List {
+                ForEach(model.boards) { board in
+                    Button {
+                        model.controller?.openBoard(board.id)
+                        isPresented = false
+                    } label: {
+                        HStack {
+                            Text(board.name)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if board.id == model.currentBoardID {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                .onDelete { offsets in
+                    let ids = offsets.map { model.boards[$0].id }
+                    for id in ids {
+                        model.controller?.deleteBoard(id)
+                    }
+                }
+            }
+            .navigationTitle("ボード一覧")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("閉じる") {
+                        isPresented = false
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("新規ボード") {
+                        model.controller?.newBoard()
+                        isPresented = false
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+struct BoardView: UIViewControllerRepresentable {
+    let model: BoardModel
+
+    func makeUIViewController(context: Context) -> BoardViewController {
+        let vc = BoardViewController(model: model)
+        model.controller = vc
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: BoardViewController, context: Context) {}
+}
+
+// MARK: - 部品ビュー
+
+/// テキスト・図形・付箋・表などを1つ表示するビュー
+final class ItemView: UIView {
+    var item: BoardItem {
+        didSet { setNeedsDisplay() }
+    }
+    var imageProvider: ((String) -> UIImage?)?
+    var boardID: UUID?
+
+    init(item: BoardItem) {
+        self.item = item
+        super.init(frame: item.frame)
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .redraw
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) は使いません")
+    }
+
+    override func draw(_ rect: CGRect) {
+        var img: UIImage?
+        if let ref = item.fileRef {
+            img = imageProvider?(ref)
+        }
+        ItemRenderer.draw(item, in: bounds, image: img, board: boardID)
+    }
+
+    /// 拡大してもぼやけないよう、表示倍率に合わせて描き直す
+    func updateScale(zoom: CGFloat, screenScale: CGFloat) {
+        let desired = screenScale * max(1, zoom)
+        let area = max(1, bounds.width * bounds.height)
+        let cap = sqrt(4_000_000 / area)
+        let s = max(1, min(desired, cap))
+        if abs(contentScaleFactor - s) > 0.01 {
+            contentScaleFactor = s
+            setNeedsDisplay()
+        }
+    }
+}
+
+/// PDF の1ページを表示するビュー。タイル描画なので、大きなPDFでも拡大してくっきり見える
+final class PDFTileView: UIView {
+    private let pdfRef: String?
+    private let pdfPage: Int
+    private let pdfBoard: UUID?
+
+    override class var layerClass: AnyClass {
+        CATiledLayer.self
+    }
+
+    init(frame: CGRect, ref: String?, page: Int, board: UUID?) {
+        self.pdfRef = ref
+        self.pdfPage = page
+        self.pdfBoard = board
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .white
+        contentMode = .redraw
+        if let tiled = layer as? CATiledLayer {
+            tiled.levelsOfDetail = 8
+            tiled.levelsOfDetailBias = 5
+            tiled.tileSize = CGSize(width: 512, height: 512)
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) は使いません")
+    }
+
+    override func draw(_ layer: CALayer, in ctx: CGContext) {
+        let area = layer.bounds
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.fill(area)
+        guard let ref = pdfRef,
+              let board = pdfBoard,
+              let page = PDFStore.shared.page(ref: ref, board: board, index: pdfPage) else {
+            return
+        }
+        ItemRenderer.drawPDF(page, in: area, ctx: ctx)
+    }
+}
+
+/// 文字入力用の小さな画面
+final class TextEditController: UIViewController {
+    private let textView = UITextView()
+    private let initialText: String
+    var onDone: ((String) -> Void)?
+
+    init(title: String, text: String) {
+        self.initialText = text
+        super.init(nibName: nil, bundle: nil)
+        self.title = title
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) は使いません")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        textView.frame = view.bounds.insetBy(dx: 12, dy: 12)
+        textView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        textView.font = UIFont.systemFont(ofSize: 20)
+        textView.text = initialText
+        view.addSubview(textView)
+        navigationItem.leftBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .cancel, target: self, action: #selector(cancelTapped)
+        )
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .done, target: self, action: #selector(doneTapped)
+        )
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        textView.becomeFirstResponder()
+    }
+
+    @objc private func cancelTapped() {
+        dismiss(animated: true)
+    }
+
+    @objc private func doneTapped() {
+        let text = textView.text ?? ""
+        dismiss(animated: true)
+        onDone?(text)
+    }
+}
+
+// MARK: - キャンバス本体
+
+final class BoardViewController: UIViewController,
+    PKCanvasViewDelegate,
+    UIGestureRecognizerDelegate,
+    PHPickerViewControllerDelegate,
+    UIDocumentPickerDelegate,
+    QLPreviewControllerDataSource {
+
+    private enum DragMode {
+        case none, move, resize
+    }
+
+    private let model: BoardModel
+    private let canvasView = PKCanvasView()
+    private let toolPicker = PKToolPicker()
+    private let loupe = LoupeView()
+
+    // 原稿の下敷き（方眼・コネクタ・部品）。PencilKit の線の下に置く
+    private let contentView = UIView()
+    private let gridView = UIView()
+    private let connectorLayer = CAShapeLayer()
+    private let selectionView = UIView()
+    private let handleView = UIView()
+    private var itemViews: [UUID: ItemView] = [:]
+    private var pdfViews: [UUID: PDFTileView] = [:]
+
+    private var tap: UITapGestureRecognizer!
+    private var itemPan: UIPanGestureRecognizer!
+
+    private var data = BoardData()
+    private var boards: [BoardMeta] = []
+    private var boardID: UUID?
+    private var images: [String: UIImage] = [:]
+
+    private var selectedID: UUID?
+    private var connectFrom: UUID?
+    private var dragMode = DragMode.none
+    private var dragStartFrame = CGRect.zero
+    private var dragBefore: BoardData?
+    private var sceneIndex = -1
+    private var previewURL: URL?
+
+    private var cancellables = Set<AnyCancellable>()
+    private let renderQueue = DispatchQueue(label: "board.loupe.render", qos: .userInteractive)
+    private var magnification: CGFloat = 2.0
+    private var isRendering = false
+    private var needsRender = false
+    private var didInitialLayout = false
+    private var pendingCenter = false
+    private var saveWorkItem: DispatchWorkItem?
+    private var hintWorkItem: DispatchWorkItem?
+    private var originalPanTouchTypes: [NSNumber] = []
+    private var lastViewing: Bool?
+    private var lastPen: Bool?
+
+    /// 原稿の広さ（ポイント）。開始位置は中央なので、上下左右に約2万ずつ使える
+    private let canvasSize = CGSize(width: 40000, height: 40000)
+    /// 第2版までの原稿の広さ（古いデータを中央へ移すときに使う）
+    private let legacyCanvasSide: CGFloat = 6000
+
+    init(model: BoardModel) {
+        self.model = model
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) は使いません")
+    }
+
+    // MARK: ライフサイクル
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+
+        overrideUserInterfaceStyle = .light
+        view.backgroundColor = UIColor(white: 0.85, alpha: 1)
+
+        canvasView.frame = view.bounds
+        canvasView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        canvasView.backgroundColor = .clear
+        canvasView.isOpaque = false
+        canvasView.drawingPolicy = .pencilOnly
+        canvasView.contentInsetAdjustmentBehavior = .never
+        canvasView.contentSize = canvasSize
+        canvasView.minimumZoomScale = 0.05
+        canvasView.maximumZoomScale = 5.0
+        canvasView.bouncesZoom = true
+        canvasView.delegate = self
+        view.addSubview(canvasView)
+
+        originalPanTouchTypes = canvasView.panGestureRecognizer.allowedTouchTypes
+
+        // 下敷き。左上を基準に拡大縮小する
+        contentView.bounds = CGRect(origin: .zero, size: canvasSize)
+        contentView.layer.anchorPoint = .zero
+        contentView.layer.position = .zero
+        contentView.backgroundColor = .white
+        contentView.isUserInteractionEnabled = false
+        canvasView.insertSubview(contentView, at: 0)
+
+        gridView.frame = contentView.bounds
+        gridView.isUserInteractionEnabled = false
+        gridView.backgroundColor = UIColor(patternImage: Self.gridTile())
+        contentView.addSubview(gridView)
+
+        connectorLayer.frame = contentView.bounds
+        connectorLayer.fillColor = nil
+        connectorLayer.strokeColor = UIColor(white: 0.4, alpha: 1).cgColor
+        connectorLayer.lineWidth = 2
+        contentView.layer.addSublayer(connectorLayer)
+
+        selectionView.isUserInteractionEnabled = false
+        selectionView.backgroundColor = .clear
+        selectionView.layer.borderColor = UIColor.systemBlue.cgColor
+        selectionView.isHidden = true
+        contentView.addSubview(selectionView)
+
+        handleView.isUserInteractionEnabled = false
+        handleView.backgroundColor = .white
+        handleView.layer.borderColor = UIColor.systemBlue.cgColor
+        handleView.isHidden = true
+        contentView.addSubview(handleView)
+
+        // 指（ペンOFF時は Pencil も）で部品を選ぶ・動かす
+        tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        canvasView.addGestureRecognizer(tap)
+
+        itemPan = UIPanGestureRecognizer(target: self, action: #selector(handleItemPan(_:)))
+        itemPan.maximumNumberOfTouches = 1
+        itemPan.delegate = self
+        canvasView.addGestureRecognizer(itemPan)
+        canvasView.panGestureRecognizer.require(toFail: itemPan)
+
+        loupe.isHidden = true
+        loupe.onFrameChange = { [weak self] in
+            self?.scheduleLoupeUpdate()
+        }
+        view.addSubview(loupe)
+
+        model.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.syncFromModel()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+
+        bootstrap()
+        syncFromModel()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        toolPicker.addObserver(canvasView)
+        updateMode()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        guard view.bounds.width > 0, view.bounds.height > 0 else { return }
+
+        if !didInitialLayout {
+            didInitialLayout = true
+            loupe.frame = CGRect(
+                x: view.bounds.midX - 180,
+                y: view.bounds.midY - 110,
+                width: 360,
+                height: 220
+            )
+        } else {
+            loupe.clampToSuperview()
+        }
+        if pendingCenter {
+            pendingCenter = false
+            centerOnContent()
+        }
+        scheduleLoupeUpdate()
+    }
+
+    @objc private func appWillResignActive() {
+        saveNow()
+    }
+
+    private static func gridTile() -> UIImage {
+        let sp = BoardRenderer.gridSpacing
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: sp, height: sp))
+        return renderer.image { _ in
+            UIColor(white: 0.78, alpha: 1).setFill()
+            UIBezierPath(ovalIn: CGRect(x: sp / 2 - 1.5, y: sp / 2 - 1.5, width: 3, height: 3)).fill()
+        }
+    }
+
+    // MARK: ボードの読み込み・保存・切替
+
+    private func bootstrap() {
+        var list = BoardStore.loadIndex()
+        if list.isEmpty {
+            let meta = BoardMeta(id: UUID(), name: "ボード 1", modified: Date())
+            // 第1版で描いた内容があれば引き継ぐ
+            let old = BoardStore.docs.appendingPathComponent("board.drawing")
+            if let d = try? Data(contentsOf: old), let drawing = try? PKDrawing(data: d) {
+                BoardStore.saveDrawing(drawing, id: meta.id)
+            }
+            list = [meta]
+            BoardStore.saveIndex(list)
+        }
+        boards = list
+        var latest = list[0]
+        for b in list where b.modified > latest.modified {
+            latest = b
+        }
+        load(boardID: latest.id)
+    }
+
+    private func load(boardID id: UUID) {
+        boardID = id
+        selectedID = nil
+        connectFrom = nil
+        sceneIndex = -1
+        data = BoardStore.loadData(id)
+
+        images = [:]
+        for item in data.items where item.kind == .image {
+            if let ref = item.fileRef, images[ref] == nil {
+                images[ref] = UIImage(contentsOfFile: BoardStore.fileURL(ref, board: id).path)
+            }
+        }
+
+        var drawing = BoardStore.loadDrawing(id)
+        if data.canvasVersion == nil {
+            // 旧キャンバス（6000×6000）のデータを、新しい広いキャンバスの中央へ1回だけ移す
+            let shift = (canvasSize.width - legacyCanvasSide) / 2
+            if !drawing.strokes.isEmpty {
+                drawing = drawing.transformed(using: CGAffineTransform(translationX: shift, y: shift))
+            }
+            for i in data.items.indices {
+                data.items[i].frame.origin.x += shift
+                data.items[i].frame.origin.y += shift
+            }
+            for i in data.scenes.indices {
+                data.scenes[i].center.x += shift
+                data.scenes[i].center.y += shift
+            }
+            data.canvasVersion = 2
+            BoardStore.saveDrawing(drawing, id: id)
+            BoardStore.saveData(data, id: id)
+        }
+        canvasView.drawing = drawing
+        canvasView.undoManager?.removeAllActions()
+
+        for (_, v) in itemViews {
+            v.removeFromSuperview()
+        }
+        itemViews = [:]
+        for (_, v) in pdfViews {
+            v.removeFromSuperview()
+        }
+        pdfViews = [:]
+
+        updateGridVisibility()
+        refreshItems()
+        publishBoardState()
+
+        if didInitialLayout {
+            centerOnContent()
+        } else {
+            pendingCenter = true
+        }
+    }
+
+    private func publishBoardState() {
+        model.boards = boards
+        model.currentBoardID = boardID
+        model.boardName = boards.first(where: { $0.id == boardID })?.name ?? ""
+        if model.showGrid != data.showGrid {
+            model.showGrid = data.showGrid
+        }
+        if model.scenes != data.scenes {
+            model.scenes = data.scenes
+        }
+    }
+
+    private func scheduleSave() {
+        saveWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.saveNow()
+        }
+        saveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+    }
+
+    private func saveNow() {
+        saveWorkItem?.cancel()
+        guard let id = boardID else { return }
+        BoardStore.saveDrawing(canvasView.drawing, id: id)
+        BoardStore.saveData(data, id: id)
+        if let i = boards.firstIndex(where: { $0.id == id }) {
+            boards[i].modified = Date()
+            BoardStore.saveIndex(boards)
+        }
+    }
+
+    func newBoard() {
+        saveNow()
+        let meta = BoardMeta(id: UUID(), name: "ボード \(boards.count + 1)", modified: Date())
+        boards.append(meta)
+        BoardStore.saveIndex(boards)
+        load(boardID: meta.id)
+    }
+
+    func openBoard(_ id: UUID) {
+        guard id != boardID, boards.contains(where: { $0.id == id }) else { return }
+        saveNow()
+        load(boardID: id)
+    }
+
+    func deleteBoard(_ id: UUID) {
+        let wasCurrent = (id == boardID)
+        if wasCurrent {
+            saveWorkItem?.cancel()
+        }
+        boards.removeAll { $0.id == id }
+        BoardStore.deleteBoard(id)
+        if boards.isEmpty {
+            boards = [BoardMeta(id: UUID(), name: "ボード 1", modified: Date())]
+        }
+        BoardStore.saveIndex(boards)
+        if wasCurrent {
+            load(boardID: boards[0].id)
+        } else {
+            publishBoardState()
+        }
+    }
+
+    func renameBoard(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let i = boards.firstIndex(where: { $0.id == boardID }) else { return }
+        boards[i].name = trimmed
+        BoardStore.saveIndex(boards)
+        publishBoardState()
+    }
+
+    // MARK: 画面側の設定を反映
+
+    private func syncFromModel() {
+        let viewing = model.isViewing
+        let pen = model.penOn
+        if lastViewing != viewing || lastPen != pen {
+            lastViewing = viewing
+            lastPen = pen
+            updateMode()
+        }
+
+        let showLoupe = viewing && model.loupeVisible
+        let mag = CGFloat(model.magnification)
+        if loupe.isHidden == showLoupe || magnification != mag {
+            loupe.isHidden = !showLoupe
+            magnification = mag
+            scheduleLoupeUpdate()
+        }
+
+        if data.showGrid != model.showGrid {
+            data.showGrid = model.showGrid
+            updateGridVisibility()
+            scheduleSave()
+            scheduleLoupeUpdate()
+        }
+
+        if !model.connectMode && connectFrom != nil {
+            connectFrom = nil
+        }
+    }
+
+    private func updateMode() {
+        let viewing = model.isViewing
+        let drawEnabled = !viewing && model.penOn
+
+        canvasView.drawingGestureRecognizer.isEnabled = drawEnabled
+
+        let fingerOnly = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        let fingerAndPencil = [
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        ]
+
+        if drawEnabled {
+            canvasView.panGestureRecognizer.allowedTouchTypes = originalPanTouchTypes
+            tap.allowedTouchTypes = fingerOnly
+            itemPan.allowedTouchTypes = fingerOnly
+        } else {
+            // ペンOFF・閲覧モードでは Pencil も指と同じ扱いにする
+            canvasView.panGestureRecognizer.allowedTouchTypes = fingerAndPencil
+            tap.allowedTouchTypes = fingerAndPencil
+            itemPan.allowedTouchTypes = fingerAndPencil
+        }
+
+        tap.isEnabled = !viewing
+        itemPan.isEnabled = !viewing
+
+        toolPicker.setVisible(drawEnabled, forFirstResponder: canvasView)
+        if drawEnabled {
+            canvasView.becomeFirstResponder()
+        }
+        if viewing {
+            select(nil)
+        }
+        updateSelectionOverlay()
+    }
+
+    private func setHint(_ text: String?) {
+        hintWorkItem?.cancel()
+        if model.hint != text {
+            model.hint = text
+        }
+        guard text != nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            if self?.model.hint != nil {
+                self?.model.hint = nil
+            }
+        }
+        hintWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: item)
+    }
+
+    // MARK: データ変更と取り消し
+
+    private var selectedItem: BoardItem? {
+        guard let id = selectedID else { return nil }
+        return data.items.first(where: { $0.id == id })
+    }
+
+    private func mutate(_ change: (inout BoardData) -> Void) {
+        let before = data
+        var copy = data
+        change(&copy)
+        guard copy != before else { return }
+        data = copy
+        registerUndo(before)
+        afterDataChange()
+    }
+
+    private func registerUndo(_ snapshot: BoardData) {
+        canvasView.undoManager?.registerUndo(withTarget: self) { target in
+            let current = target.data
+            target.data = snapshot
+            target.registerUndo(current)
+            target.afterDataChange()
+        }
+    }
+
+    private func updateGridVisibility() {
+        // 縮小しすぎると点が詰まって見づらいので、小さい倍率では隠す
+        gridView.isHidden = !data.showGrid || canvasView.zoomScale < 0.15
+    }
+
+    private func afterDataChange() {
+        updateGridVisibility()
+        refreshItems()
+        if model.scenes != data.scenes {
+            model.scenes = data.scenes
+        }
+        if model.showGrid != data.showGrid {
+            model.showGrid = data.showGrid
+        }
+        scheduleSave()
+    }
+
+    func undo() {
+        canvasView.undoManager?.undo()
+    }
+
+    func redo() {
+        canvasView.undoManager?.redo()
+    }
+
+    // MARK: 部品の表示更新
+
+    private func refreshItems() {
+        let ids = Set(data.items.map { $0.id })
+        for (id, v) in itemViews where !ids.contains(id) {
+            v.removeFromSuperview()
+            itemViews[id] = nil
+        }
+        for (id, v) in pdfViews where !ids.contains(id) {
+            v.removeFromSuperview()
+            pdfViews[id] = nil
+        }
+        let zoom = canvasView.zoomScale
+        let screenScale = view.window?.screen.scale ?? 2.0
+        for item in data.items {
+            if item.kind == .pdf {
+                let p: PDFTileView
+                if let existing = pdfViews[item.id] {
+                    p = existing
+                } else {
+                    p = PDFTileView(frame: item.frame, ref: item.fileRef, page: item.page ?? 0, board: boardID)
+                    pdfViews[item.id] = p
+                    contentView.addSubview(p)
+                }
+                if p.frame != item.frame {
+                    p.frame = item.frame
+                    p.setNeedsDisplay()
+                }
+                contentView.bringSubviewToFront(p)
+                continue
+            }
+
+            let v: ItemView
+            if let existing = itemViews[item.id] {
+                v = existing
+            } else {
+                v = ItemView(item: item)
+                v.boardID = boardID
+                v.imageProvider = { [weak self] ref in
+                    self?.images[ref]
+                }
+                itemViews[item.id] = v
+                contentView.addSubview(v)
+            }
+            if v.item != item {
+                v.item = item
+            }
+            if v.frame != item.frame {
+                v.frame = item.frame
+            }
+            contentView.bringSubviewToFront(v)
+            v.updateScale(zoom: zoom, screenScale: screenScale)
+        }
+        if let sel = selectedID, !ids.contains(sel) {
+            selectedID = nil
+        }
+        updateConnectors()
+        updateSelectionOverlay()
+        publishSelection()
+        scheduleLoupeUpdate()
+    }
+
+    private func updateConnectors() {
+        connectorLayer.path = BoardRenderer.connectorPath(data).cgPath
+    }
+
+    private func publishSelection() {
+        let kind = selectedItem?.kind
+        if model.selectedKind != kind {
+            model.selectedKind = kind
+        }
+        let locked = selectedItem?.locked ?? false
+        if model.selectedLocked != locked {
+            model.selectedLocked = locked
+        }
+    }
+
+    private func select(_ id: UUID?) {
+        selectedID = id
+        updateSelectionOverlay()
+        publishSelection()
+    }
+
+    private func updateSelectionOverlay() {
+        guard let item = selectedItem, !model.isViewing else {
+            selectionView.isHidden = true
+            handleView.isHidden = true
+            return
+        }
+        let z = max(0.01, canvasView.zoomScale)
+        let isLocked = item.locked ?? false
+        selectionView.isHidden = false
+        handleView.isHidden = isLocked
+        selectionView.layer.borderColor = (isLocked ? UIColor.systemOrange : UIColor.systemBlue).cgColor
+        selectionView.frame = item.frame.insetBy(dx: -3 / z, dy: -3 / z)
+        selectionView.layer.borderWidth = 2 / z
+        let s = 22 / z
+        handleView.frame = CGRect(x: item.frame.maxX - s / 2, y: item.frame.maxY - s / 2, width: s, height: s)
+        handleView.layer.cornerRadius = s / 2
+        handleView.layer.borderWidth = 2 / z
+        contentView.bringSubviewToFront(selectionView)
+        contentView.bringSubviewToFront(handleView)
+    }
+
+    private func handleRect(for frame: CGRect) -> CGRect {
+        let s = 52 / max(0.01, canvasView.zoomScale)
+        return CGRect(x: frame.maxX - s / 2, y: frame.maxY - s / 2, width: s, height: s)
+    }
+
+    private func hitItem(at p: CGPoint, includeLocked: Bool = true) -> BoardItem? {
+        let slop = 8 / max(0.01, canvasView.zoomScale)
+        for item in data.items.reversed() {
+            if !includeLocked && (item.locked ?? false) {
+                continue
+            }
+            if item.frame.insetBy(dx: -slop, dy: -slop).contains(p) {
+                return item
+            }
+        }
+        return nil
+    }
+
+    // MARK: タップ・ドラッグ
+
+    @objc private func handleTap(_ g: UITapGestureRecognizer) {
+        let p = g.location(in: contentView)
+        let hit = hitItem(at: p)
+
+        if model.connectMode {
+            guard let target = hit else {
+                connectFrom = nil
+                select(nil)
+                setHint("つなぎたい部品をタップしてください")
+                return
+            }
+            if let from = connectFrom, from != target.id {
+                mutate { d in
+                    let exists = d.connectors.contains {
+                        ($0.from == from && $0.to == target.id) || ($0.from == target.id && $0.to == from)
+                    }
+                    if !exists {
+                        d.connectors.append(BoardConnector(from: from, to: target.id))
+                    }
+                }
+                connectFrom = nil
+                select(target.id)
+                setHint("つなぎました。続けて別の部品をタップできます")
+            } else {
+                connectFrom = target.id
+                select(target.id)
+                setHint("つなぐ相手をタップしてください")
+            }
+            return
+        }
+
+        if let target = hit {
+            if target.id == selectedID {
+                activate(target, at: p)
+            } else {
+                select(target.id)
+            }
+        } else {
+            select(nil)
+        }
+    }
+
+    /// 選択済みの部品をもう一度タップしたときの動作
+    private func activate(_ item: BoardItem, at p: CGPoint) {
+        switch item.kind {
+        case .text, .sticky, .shape:
+            if item.kind == .shape && (item.shape == .line || item.shape == .arrow) {
+                return
+            }
+            editText(of: item.id)
+        case .table:
+            let rows = max(1, item.rows)
+            let cols = max(1, item.cols)
+            let col = min(cols - 1, max(0, Int((p.x - item.frame.minX) / (item.frame.width / CGFloat(cols)))))
+            let row = min(rows - 1, max(0, Int((p.y - item.frame.minY) / (item.frame.height / CGFloat(rows)))))
+            let index = row * cols + col
+            let cells = ItemRenderer.normalizedCells(item)
+            let id = item.id
+            presentTextEditor(title: "セルを編集", text: cells[index]) { [weak self] newText in
+                self?.mutate { d in
+                    if let i = d.items.firstIndex(where: { $0.id == id }) {
+                        var c = ItemRenderer.normalizedCells(d.items[i])
+                        if index < c.count {
+                            c[index] = newText
+                        }
+                        d.items[i].cells = c
+                    }
+                }
+            }
+        case .file:
+            if let ref = item.fileRef, let id = boardID {
+                previewURL = BoardStore.fileURL(ref, board: id)
+                let ql = QLPreviewController()
+                ql.dataSource = self
+                present(ql, animated: true)
+            }
+        case .image, .pdf:
+            break
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === itemPan else { return true }
+        if model.isViewing {
+            return false
+        }
+        // 指を置いた最初の位置で、何をつかんだか判定する
+        let p = itemPan.location(in: contentView)
+        let t = itemPan.translation(in: contentView)
+        let start = CGPoint(x: p.x - t.x, y: p.y - t.y)
+
+        if let sel = selectedItem, !(sel.locked ?? false), handleRect(for: sel.frame).contains(start) {
+            dragMode = .resize
+            return true
+        }
+        // ロック中の部品（下絵など）はつかまない。その上では普通にスクロールできる
+        if let hit = hitItem(at: start, includeLocked: false) {
+            select(hit.id)
+            dragMode = .move
+            return true
+        }
+        dragMode = .none
+        return false
+    }
+
+    @objc private func handleItemPan(_ g: UIPanGestureRecognizer) {
+        switch g.state {
+        case .began:
+            guard let item = selectedItem else { return }
+            dragStartFrame = item.frame
+            dragBefore = data
+        case .changed:
+            guard let id = selectedID, let index = data.items.firstIndex(where: { $0.id == id }) else { return }
+            let t = g.translation(in: contentView)
+            var f = dragStartFrame
+            if dragMode == .move {
+                f.origin.x += t.x
+                f.origin.y += t.y
+            } else if dragMode == .resize {
+                let kind = data.items[index].kind
+                if (kind == .image || kind == .pdf) && dragStartFrame.width > 0 && dragStartFrame.height > 0 {
+                    // 写真とPDFは縦横比を保つ
+                    let sx = (dragStartFrame.width + t.x) / dragStartFrame.width
+                    let sy = (dragStartFrame.height + t.y) / dragStartFrame.height
+                    let s = max(max(sx, sy), 40 / dragStartFrame.width)
+                    f.size.width = dragStartFrame.width * s
+                    f.size.height = dragStartFrame.height * s
+                } else {
+                    f.size.width = max(40, dragStartFrame.width + t.x)
+                    f.size.height = max(20, dragStartFrame.height + t.y)
+                }
+            }
+            data.items[index].frame = f
+            if let v = itemViews[id] {
+                v.frame = f
+            } else if let p = pdfViews[id] {
+                p.frame = f
+            }
+            updateSelectionOverlay()
+            updateConnectors()
+            scheduleLoupeUpdate()
+        case .ended, .cancelled, .failed:
+            if let before = dragBefore, before != data {
+                registerUndo(before)
+                scheduleSave()
+                if let id = selectedID, let v = itemViews[id] {
+                    v.updateScale(zoom: canvasView.zoomScale, screenScale: view.window?.screen.scale ?? 2.0)
+                }
+            }
+            dragBefore = nil
+            dragMode = .none
+        default:
+            break
+        }
+    }
+
+    // MARK: 部品の追加
+
+    private var visibleCenter: CGPoint {
+        let z = max(0.01, canvasView.zoomScale)
+        return CGPoint(
+            x: (canvasView.contentOffset.x + canvasView.bounds.width / 2) / z,
+            y: (canvasView.contentOffset.y + canvasView.bounds.height / 2) / z
+        )
+    }
+
+    private func insert(_ item: BoardItem) {
+        var newItem = item
+        let c = visibleCenter
+        // 連続で追加しても重ならないよう少しずらす
+        let shift = CGFloat(data.items.count % 6) * 16
+        newItem.frame.origin = CGPoint(
+            x: c.x - item.frame.width / 2 + shift,
+            y: c.y - item.frame.height / 2 + shift
+        )
+        mutate { d in
+            d.items.append(newItem)
+        }
+        select(newItem.id)
+    }
+
+    func addText() {
+        var item = BoardItem(kind: .text, frame: CGRect(x: 0, y: 0, width: 320, height: 60))
+        item.fontSize = 28
+        insert(item)
+        editText(of: item.id)
+    }
+
+    func addShape(_ kind: ShapeKind) {
+        let isLine = (kind == .line || kind == .arrow)
+        var item = BoardItem(
+            kind: .shape,
+            frame: CGRect(x: 0, y: 0, width: isLine ? 240 : 200, height: isLine ? 40 : 140)
+        )
+        item.shape = kind
+        item.colorHex = "007AFF"
+        item.fontSize = 20
+        insert(item)
+    }
+
+    func addSticky() {
+        var item = BoardItem(kind: .sticky, frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        item.colorHex = "FFE66D"
+        item.fontSize = 20
+        insert(item)
+        editText(of: item.id)
+    }
+
+    func addTable() {
+        var item = BoardItem(kind: .table, frame: CGRect(x: 0, y: 0, width: 360, height: 180))
+        item.fontSize = 16
+        item.rows = 3
+        item.cols = 3
+        item.cells = Array(repeating: "", count: 9)
+        insert(item)
+        setHint("表を選んだ状態でセルをタップすると文字を入れられます")
+    }
+
+    private func addImage(_ source: UIImage) {
+        guard let id = boardID else { return }
+        // 大きすぎる写真は縮めて保存する
+        let maxSide: CGFloat = 2000
+        let longest = max(source.size.width, source.size.height)
+        var image = source
+        if longest > maxSide {
+            let s = maxSide / longest
+            let size = CGSize(width: source.size.width * s, height: source.size.height * s)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                source.draw(in: CGRect(origin: .zero, size: size))
+            }
+        }
+        guard let jpeg = image.jpegData(compressionQuality: 0.9) else { return }
+        let name = UUID().uuidString + ".jpg"
+        try? jpeg.write(to: BoardStore.fileURL(name, board: id), options: .atomic)
+        images[name] = image
+
+        let w: CGFloat = 400
+        let h = image.size.width > 0 ? w * image.size.height / image.size.width : 300
+        var item = BoardItem(kind: .image, frame: CGRect(x: 0, y: 0, width: w, height: h))
+        item.fileRef = name
+        insert(item)
+    }
+
+    func pickPhoto() {
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        guard let provider = results.first?.itemProvider,
+              provider.canLoadObject(ofClass: UIImage.self) else {
+            return
+        }
+        provider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
+            guard let image = object as? UIImage else { return }
+            DispatchQueue.main.async {
+                self?.addImage(image)
+            }
+        }
+    }
+
+    func pickFile() {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.item], asCopy: true)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first, let id = boardID else { return }
+        if url.pathExtension.lowercased() == "pdf" {
+            addPDF(from: url)
+            return
+        }
+        if let image = UIImage(contentsOfFile: url.path) {
+            addImage(image)
+            return
+        }
+        let name = UUID().uuidString + "-" + url.lastPathComponent
+        try? FileManager.default.copyItem(at: url, to: BoardStore.fileURL(name, board: id))
+        var item = BoardItem(kind: .file, frame: CGRect(x: 0, y: 0, width: 160, height: 150))
+        item.fileRef = name
+        item.displayName = url.lastPathComponent
+        insert(item)
+    }
+
+    func pickPDF() {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.pdf], asCopy: true)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    /// PDF を下絵として配置する（1ページ = 1部品、ロック状態、いちばん下の層）
+    private func addPDF(from url: URL) {
+        guard let id = boardID else { return }
+        let name = UUID().uuidString + ".pdf"
+        let dest = BoardStore.fileURL(name, board: id)
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            setHint("PDFを読み込めませんでした")
+            return
+        }
+        guard let doc = CGPDFDocument(dest as CFURL), doc.numberOfPages > 0 else {
+            setHint("PDFを開けませんでした")
+            return
+        }
+        let count = min(doc.numberOfPages, 30)
+        let c = visibleCenter
+        var newItems: [BoardItem] = []
+        var area: CGRect?
+        var y = c.y
+        for i in 0..<count {
+            guard let page = doc.page(at: i + 1) else { continue }
+            let box = page.getBoxRect(.cropBox)
+            guard box.width > 0, box.height > 0 else { continue }
+            if newItems.isEmpty {
+                y = c.y - box.height / 2
+            }
+            var item = BoardItem(kind: .pdf, frame: CGRect(x: c.x - box.width / 2, y: y, width: box.width, height: box.height))
+            item.fileRef = name
+            item.page = i
+            item.locked = true
+            item.displayName = url.lastPathComponent
+            newItems.append(item)
+            if let a = area {
+                area = a.union(item.frame)
+            } else {
+                area = item.frame
+            }
+            y += box.height + 40
+        }
+        guard !newItems.isEmpty, let placed = area else {
+            setHint("PDFにページがありません")
+            return
+        }
+        mutate { d in
+            d.items.insert(contentsOf: newItems, at: 0)
+        }
+        select(nil)
+
+        // 読み込んだ下絵の全体が見えるように表示を合わせる
+        let fit = placed.insetBy(dx: -60, dy: -60)
+        let z = min(canvasView.bounds.width / fit.width, canvasView.bounds.height / fit.height, 1.0)
+        setZoom(z, center: CGPoint(x: fit.midX, y: fit.midY))
+
+        if doc.numberOfPages > count {
+            setHint("PDFの先頭\(count)ページを下絵として配置しました（ロック中）")
+        } else {
+            setHint("PDFを下絵として配置しました（ロック中）。タップして「ロック解除」で動かせます")
+        }
+    }
+
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+        previewURL == nil ? 0 : 1
+    }
+
+    func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+        (previewURL ?? BoardStore.docs) as NSURL
+    }
+
+    // MARK: 選択中の部品への操作
+
+    private func presentTextEditor(title: String, text: String, onDone: @escaping (String) -> Void) {
+        let editor = TextEditController(title: title, text: text)
+        editor.onDone = onDone
+        let nav = UINavigationController(rootViewController: editor)
+        nav.modalPresentationStyle = .formSheet
+        present(nav, animated: true)
+    }
+
+    private func editText(of id: UUID) {
+        guard let item = data.items.first(where: { $0.id == id }) else { return }
+        presentTextEditor(title: "文字を編集", text: item.text) { [weak self] newText in
+            self?.mutate { d in
+                if let i = d.items.firstIndex(where: { $0.id == id }) {
+                    d.items[i].text = newText
+                }
+            }
+        }
+    }
+
+    func editSelectionText() {
+        guard let id = selectedID else { return }
+        editText(of: id)
+    }
+
+    func setSelectionColor(_ hex: String) {
+        guard let id = selectedID else { return }
+        mutate { d in
+            if let i = d.items.firstIndex(where: { $0.id == id }) {
+                d.items[i].colorHex = hex
+            }
+        }
+    }
+
+    func changeFontSize(_ delta: CGFloat) {
+        guard let id = selectedID else { return }
+        mutate { d in
+            if let i = d.items.firstIndex(where: { $0.id == id }) {
+                d.items[i].fontSize = min(200, max(8, d.items[i].fontSize + delta))
+            }
+        }
+    }
+
+    func reorderSelection(toFront: Bool) {
+        guard let id = selectedID else { return }
+        mutate { d in
+            if let i = d.items.firstIndex(where: { $0.id == id }) {
+                let item = d.items.remove(at: i)
+                if toFront {
+                    d.items.append(item)
+                } else {
+                    d.items.insert(item, at: 0)
+                }
+            }
+        }
+    }
+
+    func toggleLockSelection() {
+        guard let id = selectedID else { return }
+        mutate { d in
+            if let i = d.items.firstIndex(where: { $0.id == id }) {
+                let now = d.items[i].locked ?? false
+                d.items[i].locked = !now
+            }
+        }
+    }
+
+    func duplicateSelection() {
+        guard let item = selectedItem else { return }
+        var copy = item
+        copy.locked = nil
+        copy.id = UUID()
+        copy.frame.origin.x += 30
+        copy.frame.origin.y += 30
+        mutate { d in
+            d.items.append(copy)
+        }
+        select(copy.id)
+    }
+
+    func deleteSelection() {
+        guard let id = selectedID else { return }
+        mutate { d in
+            d.items.removeAll { $0.id == id }
+            d.connectors.removeAll { $0.from == id || $0.to == id }
+        }
+        select(nil)
+    }
+
+    func disconnectSelection() {
+        guard let id = selectedID else { return }
+        mutate { d in
+            d.connectors.removeAll { $0.from == id || $0.to == id }
+        }
+    }
+
+    func tableOp(rowDelta: Int, colDelta: Int) {
+        guard let id = selectedID else { return }
+        mutate { d in
+            guard let i = d.items.firstIndex(where: { $0.id == id }), d.items[i].kind == .table else { return }
+            let old = d.items[i]
+            let oldRows = max(1, old.rows)
+            let oldCols = max(1, old.cols)
+            let newRows = max(1, oldRows + rowDelta)
+            let newCols = max(1, oldCols + colDelta)
+            if newRows == oldRows && newCols == oldCols {
+                return
+            }
+            let oldCells = ItemRenderer.normalizedCells(old)
+            var cells: [String] = []
+            for r in 0..<newRows {
+                for c in 0..<newCols {
+                    if r < oldRows && c < oldCols {
+                        cells.append(oldCells[r * oldCols + c])
+                    } else {
+                        cells.append("")
+                    }
+                }
+            }
+            d.items[i].rows = newRows
+            d.items[i].cols = newCols
+            d.items[i].cells = cells
+            d.items[i].frame.size.width = old.frame.width * CGFloat(newCols) / CGFloat(oldCols)
+            d.items[i].frame.size.height = old.frame.height * CGFloat(newRows) / CGFloat(oldRows)
+        }
+    }
+
+    // MARK: 拡大率・表示位置・シーン
+
+    private func contentBounds() -> CGRect? {
+        var result: CGRect?
+        let ink = canvasView.drawing.bounds
+        if !ink.isNull && !ink.isEmpty && !ink.isInfinite {
+            result = ink
+        }
+        for item in data.items {
+            if let r = result {
+                result = r.union(item.frame)
+            } else {
+                result = item.frame
+            }
+        }
+        return result
+    }
+
+    private func centerOn(_ c: CGPoint) {
+        let z = canvasView.zoomScale
+        let size = canvasView.bounds.size
+        let maxX = max(0, canvasSize.width * z - size.width)
+        let maxY = max(0, canvasSize.height * z - size.height)
+        let offset = CGPoint(
+            x: min(max(c.x * z - size.width / 2, 0), maxX),
+            y: min(max(c.y * z - size.height / 2, 0), maxY)
+        )
+        canvasView.setContentOffset(offset, animated: false)
+        scheduleLoupeUpdate()
+    }
+
+    private func setZoom(_ zoom: CGFloat, center: CGPoint?) {
+        let c = center ?? visibleCenter
+        let z = min(max(zoom, canvasView.minimumZoomScale), canvasView.maximumZoomScale)
+        canvasView.setZoomScale(z, animated: false)
+        applyZoom()
+        centerOn(c)
+        refreshItemScales()
+    }
+
+    private func centerOnContent() {
+        canvasView.setZoomScale(1.0, animated: false)
+        applyZoom()
+        if let b = contentBounds() {
+            centerOn(CGPoint(x: b.midX, y: b.midY))
+        } else {
+            centerOn(CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2))
+        }
+        refreshItemScales()
+    }
+
+    func setZoomPercent(_ percent: Int) {
+        setZoom(CGFloat(percent) / 100, center: nil)
+    }
+
+    func zoomToFit() {
+        guard let b = contentBounds()?.insetBy(dx: -60, dy: -60), b.width > 0, b.height > 0 else {
+            setHint("表示する内容がまだありません")
+            return
+        }
+        let z = min(canvasView.bounds.width / b.width, canvasView.bounds.height / b.height)
+        setZoom(z, center: CGPoint(x: b.midX, y: b.midY))
+    }
+
+    func addScene() {
+        let scene = BoardScene(
+            name: "シーン \(data.scenes.count + 1)",
+            center: visibleCenter,
+            zoom: canvasView.zoomScale
+        )
+        data.scenes.append(scene)
+        sceneIndex = data.scenes.count - 1
+        model.scenes = data.scenes
+        scheduleSave()
+        setHint("「\(scene.name)」を登録しました")
+    }
+
+    func goScene(_ id: UUID) {
+        guard let i = data.scenes.firstIndex(where: { $0.id == id }) else { return }
+        sceneIndex = i
+        let scene = data.scenes[i]
+        setZoom(scene.zoom, center: scene.center)
+        setHint(scene.name)
+    }
+
+    func stepScene(_ delta: Int) {
+        let n = data.scenes.count
+        guard n > 0 else {
+            setHint("シーンがありません。星のボタンで今の表示を登録できます")
+            return
+        }
+        var next = sceneIndex + delta
+        if sceneIndex < 0 {
+            next = delta > 0 ? 0 : n - 1
+        }
+        next = ((next % n) + n) % n
+        goScene(data.scenes[next].id)
+    }
+
+    func deleteScene(_ id: UUID) {
+        data.scenes.removeAll { $0.id == id }
+        sceneIndex = -1
+        model.scenes = data.scenes
+        scheduleSave()
+    }
+
+    private func applyZoom() {
+        let z = canvasView.zoomScale
+        contentView.transform = CGAffineTransform(scaleX: z, y: z)
+        let percent = Int((z * 100).rounded())
+        if model.zoomPercent != percent {
+            model.zoomPercent = percent
+        }
+        updateGridVisibility()
+        updateSelectionOverlay()
+    }
+
+    private func refreshItemScales() {
+        let zoom = canvasView.zoomScale
+        let screenScale = view.window?.screen.scale ?? 2.0
+        for (_, v) in itemViews {
+            v.updateScale(zoom: zoom, screenScale: screenScale)
+        }
+    }
+
+    // MARK: 書き出し
+
+    func export(pdf: Bool) {
+        guard let rect = contentBounds()?.insetBy(dx: -40, dy: -40), rect.width > 0, rect.height > 0 else {
+            setHint("書き出す内容がまだありません")
+            return
+        }
+        let rawName = model.boardName.isEmpty ? "board" : model.boardName
+        let safeName = rawName.replacingOccurrences(of: "/", with: "-")
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(safeName + (pdf ? ".pdf" : ".png"))
+
+        let drawing = canvasView.drawing
+        var out: Data?
+        if pdf {
+            out = BoardRenderer.pdf(rect: rect, drawing: drawing, data: data, images: images, board: boardID)
+        } else {
+            let scale = min(2.0, sqrt(16_000_000 / (rect.width * rect.height)))
+            let image = BoardRenderer.image(rect: rect, scale: scale, drawing: drawing, data: data, images: images, board: boardID)
+            out = image.pngData()
+        }
+        guard let bytes = out else { return }
+        do {
+            try bytes.write(to: url, options: .atomic)
+        } catch {
+            setHint("書き出しに失敗しました")
+            return
+        }
+        let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let pop = share.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.maxX - 140, y: 60, width: 1, height: 1)
+        }
+        present(share, animated: true)
+    }
+
+    // MARK: 拡大窓の描画
+
+    private func scheduleLoupeUpdate() {
+        guard didInitialLayout, !loupe.isHidden else { return }
+        guard loupe.bounds.width > 0, loupe.bounds.height > 0 else { return }
+
+        // 描画中に次の要求が来たら、終わってから最新の状態で1回だけ描き直す
+        if isRendering {
+            needsRender = true
+            return
+        }
+        isRendering = true
+
+        let drawing = canvasView.drawing
+        let snapshot = data
+        let imageSnapshot = images
+        let boardSnapshot = boardID
+        let zoom = max(0.01, canvasView.zoomScale)
+        let total = zoom * magnification
+
+        // 拡大窓の中心が、原稿のどの位置にあたるかを求める
+        let centerInScroll = canvasView.convert(
+            CGPoint(x: loupe.frame.midX, y: loupe.frame.midY),
+            from: view
+        )
+        let size = CGSize(
+            width: loupe.bounds.width / total,
+            height: loupe.bounds.height / total
+        )
+        let rect = CGRect(
+            x: centerInScroll.x / zoom - size.width / 2,
+            y: centerInScroll.y / zoom - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+        let screenScale = view.window?.screen.scale ?? 2.0
+        let renderScale = total * screenScale
+
+        renderQueue.async { [weak self] in
+            // 線も文字も図形もデータから描き直すので、拡大してもぼやけない
+            let image = BoardRenderer.image(
+                rect: rect,
+                scale: renderScale,
+                drawing: drawing,
+                data: snapshot,
+                images: imageSnapshot,
+                board: boardSnapshot
+            )
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.loupe.imageView.image = image
+                self.isRendering = false
+                if self.needsRender {
+                    self.needsRender = false
+                    self.scheduleLoupeUpdate()
+                }
+            }
+        }
+    }
+
+    // MARK: PKCanvasViewDelegate / UIScrollViewDelegate
+
+    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+        scheduleLoupeUpdate()
+        scheduleSave()
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        scheduleLoupeUpdate()
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        applyZoom()
+        scheduleLoupeUpdate()
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        applyZoom()
+        refreshItemScales()
+    }
+}
+
+// MARK: - 拡大窓（長方形の虫眼鏡）
+
+final class LoupeView: UIView {
+
+    let imageView = UIImageView()
+    var onFrameChange: (() -> Void)?
+
+    private let handle = UIImageView(
+        image: UIImage(systemName: "arrow.up.left.and.arrow.down.right")
+    )
+    private var movePan: UIPanGestureRecognizer!
+    private var resizePan: UIPanGestureRecognizer!
+    private var startFrame = CGRect.zero
+    private let minSize = CGSize(width: 120, height: 80)
+    private let handleSize: CGFloat = 44
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) は使いません")
+    }
+
+    private func setup() {
+        backgroundColor = .white
+        layer.cornerRadius = 6
+        layer.borderWidth = 2
+        layer.borderColor = UIColor.systemBlue.cgColor
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.25
+        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 3)
+
+        imageView.frame = bounds
+        imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        imageView.contentMode = .scaleToFill
+        imageView.clipsToBounds = true
+        imageView.layer.cornerRadius = 6
+        imageView.backgroundColor = .white
+        addSubview(imageView)
+
+        handle.frame = CGRect(
+            x: bounds.width - handleSize,
+            y: bounds.height - handleSize,
+            width: handleSize,
+            height: handleSize
+        )
+        handle.autoresizingMask = [.flexibleLeftMargin, .flexibleTopMargin]
+        handle.contentMode = .center
+        handle.tintColor = .systemBlue
+        handle.backgroundColor = UIColor.white.withAlphaComponent(0.85)
+        handle.layer.cornerRadius = 6
+        handle.isUserInteractionEnabled = true
+        addSubview(handle)
+
+        // 窓の中をドラッグ → 窓を移動
+        movePan = UIPanGestureRecognizer(target: self, action: #selector(handleMove(_:)))
+        addGestureRecognizer(movePan)
+
+        // 右下のつまみをドラッグ → 窓の大きさを変更
+        resizePan = UIPanGestureRecognizer(target: self, action: #selector(handleResize(_:)))
+        handle.addGestureRecognizer(resizePan)
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === movePan {
+            return !handle.frame.contains(gestureRecognizer.location(in: self))
+        }
+        return true
+    }
+
+    @objc private func handleMove(_ g: UIPanGestureRecognizer) {
+        guard let sv = superview else { return }
+        if g.state == .began {
+            startFrame = frame
+        }
+        let t = g.translation(in: sv)
+        var f = startFrame.offsetBy(dx: t.x, dy: t.y)
+        f.origin.x = min(max(f.origin.x, 0), max(0, sv.bounds.width - f.width))
+        f.origin.y = min(max(f.origin.y, 0), max(0, sv.bounds.height - f.height))
+        frame = f
+        onFrameChange?()
+    }
+
+    @objc private func handleResize(_ g: UIPanGestureRecognizer) {
+        guard let sv = superview else { return }
+        if g.state == .began {
+            startFrame = frame
+        }
+        let t = g.translation(in: sv)
+        var f = startFrame
+        let maxW = max(minSize.width, sv.bounds.width - f.minX)
+        let maxH = max(minSize.height, sv.bounds.height - f.minY)
+        f.size.width = min(max(startFrame.width + t.x, minSize.width), maxW)
+        f.size.height = min(max(startFrame.height + t.y, minSize.height), maxH)
+        frame = f
+        onFrameChange?()
+    }
+
+    /// 画面回転などで窓がはみ出したら、画面内に戻す
+    func clampToSuperview() {
+        guard let sv = superview, frame.width > 0 else { return }
+        var f = frame
+        f.size.width = min(f.width, sv.bounds.width)
+        f.size.height = min(f.height, sv.bounds.height)
+        f.origin.x = min(max(f.origin.x, 0), max(0, sv.bounds.width - f.width))
+        f.origin.y = min(max(f.origin.y, 0), max(0, sv.bounds.height - f.height))
+        if f != frame {
+            frame = f
+        }
+    }
+}
