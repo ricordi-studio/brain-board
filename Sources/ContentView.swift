@@ -792,7 +792,9 @@ struct ContentView: View {
                     Spacer(minLength: 0)
                     topRight
                 }
-                if !model.isViewing && model.selectedKind != nil {
+                if !model.isViewing,
+                   let kind = model.selectedKind,
+                   kind != .image, kind != .pdf, kind != .file {
                     SelectionBar(model: model)
                 }
                 if let hint = model.hint {
@@ -1040,13 +1042,10 @@ struct ContentView: View {
     }
 }
 
-/// 部品を選んだときに出る操作バー
+/// 文字や色を持つ部品を選んだときに出る操作バー。
+/// 重なり・変形・編集・削除などは、部品の長押しメニューにある
 struct SelectionBar: View {
     @ObservedObject var model: BoardModel
-
-    private var isMedia: Bool {
-        model.selectedKind == .image || model.selectedKind == .pdf
-    }
 
     var body: some View {
         HStack(spacing: 14) {
@@ -1063,59 +1062,18 @@ struct SelectionBar: View {
                     Button("列を削除") { model.controller?.tableOp(rowDelta: 0, colDelta: -1) }
                 }
             }
-            if !isMedia && model.selectedKind != .file {
-                Menu("色") {
-                    ForEach(boardPalette) { c in
-                        Button(c.name) {
-                            model.controller?.setSelectionColor(c.hex)
-                        }
-                    }
-                }
-                Button("A−") {
-                    model.controller?.changeFontSize(-4)
-                }
-                Button("A＋") {
-                    model.controller?.changeFontSize(4)
-                }
-            }
-            Menu("重なり") {
-                Button("最前面へ") { model.controller?.reorderSelection(.front) }
-                Button("一つ前へ") { model.controller?.reorderSelection(.forward) }
-                Button("一つ後ろへ") { model.controller?.reorderSelection(.backward) }
-                Button("最背面へ") { model.controller?.reorderSelection(.back) }
-            }
-            Menu("変形") {
-                Button("右に90°回転") { model.controller?.rotateSelection(byDegrees: 90) }
-                Button("左に90°回転") { model.controller?.rotateSelection(byDegrees: -90) }
-                Button("回転を元に戻す") { model.controller?.resetRotation() }
-                Divider()
-                Button("左右反転") { model.controller?.flipSelection(horizontal: true) }
-                Button("上下反転") { model.controller?.flipSelection(horizontal: false) }
-                if isMedia {
-                    Divider()
-                    Button("トリミング") { model.controller?.cropSelection() }
-                    Button("トリミングを解除") { model.controller?.resetCrop() }
-                    Button(model.selectedFreeAspect ? "縦横比を固定する" : "縦横比の固定を外す") {
-                        model.controller?.toggleFreeAspect()
+            Menu("色") {
+                ForEach(boardPalette) { c in
+                    Button(c.name) {
+                        model.controller?.setSelectionColor(c.hex)
                     }
                 }
             }
-            Menu("編集") {
-                Button("コピー") { model.controller?.copySelection() }
-                Button("カット") { model.controller?.cutSelection() }
-                Button("貼り付け") { model.controller?.pasteClipboard() }
-                Button("複製") { model.controller?.duplicateSelection() }
+            Button("A−") {
+                model.controller?.changeFontSize(-4)
             }
-            Menu("その他") {
-                Button(model.selectedLocked ? "ロック解除" : "ロック") {
-                    model.controller?.toggleLockSelection()
-                }
-                Button("接続を解除") {
-                    model.controller?.disconnectSelection()
-                }
-            }
-            Button("削除", role: .destructive) {
-                model.controller?.deleteSelection()
+            Button("A＋") {
+                model.controller?.changeFontSize(4)
             }
         }
         .font(.subheadline)
@@ -1489,7 +1447,8 @@ final class BoardViewController: UIViewController,
     UIGestureRecognizerDelegate,
     PHPickerViewControllerDelegate,
     UIDocumentPickerDelegate,
-    QLPreviewControllerDataSource {
+    QLPreviewControllerDataSource,
+    UIEditMenuInteractionDelegate {
 
     private enum DragMode {
         case none, move, resize, rotate
@@ -1513,7 +1472,7 @@ final class BoardViewController: UIViewController,
     private let gridView = UIView()
     private let connectorLayer = CAShapeLayer()
     private let selectionView = UIView()
-    private let handleView = UIView()
+    private var handleViews: [UIView] = []
     private let rotateHandleView = UIView()
     private var itemViews: [UUID: ItemView] = [:]
     private var pdfViews: [UUID: PDFTileView] = [:]
@@ -1531,6 +1490,11 @@ final class BoardViewController: UIViewController,
     private var dragMode = DragMode.none
     private var dragStartFrame = CGRect.zero
     private var dragStartRotation: CGFloat = 0
+    private var dragCorner = 3
+    private var objectLongPress: UILongPressGestureRecognizer!
+    private var objectMenuInteraction: UIEditMenuInteraction!
+    private var menuItemID: UUID?
+    private var didShowMenuHint = false
     private var dragBefore: BoardData?
     private var sceneIndex = -1
     private var previewURL: URL?
@@ -1613,11 +1577,16 @@ final class BoardViewController: UIViewController,
         selectionView.isHidden = true
         contentView.addSubview(selectionView)
 
-        handleView.isUserInteractionEnabled = false
-        handleView.backgroundColor = .white
-        handleView.layer.borderColor = UIColor.systemBlue.cgColor
-        handleView.isHidden = true
-        contentView.addSubview(handleView)
+        // 四隅のサイズ変更つまみ（白丸）。順に 左上・右上・左下・右下
+        for _ in 0..<4 {
+            let h = UIView()
+            h.isUserInteractionEnabled = false
+            h.backgroundColor = .white
+            h.layer.borderColor = UIColor.systemBlue.cgColor
+            h.isHidden = true
+            contentView.addSubview(h)
+            handleViews.append(h)
+        }
 
         // 回転用のつまみ（部品の上に出る青い丸）
         rotateHandleView.isUserInteractionEnabled = false
@@ -1635,6 +1604,15 @@ final class BoardViewController: UIViewController,
         itemPan.delegate = self
         canvasView.addGestureRecognizer(itemPan)
         canvasView.panGestureRecognizer.require(toFail: itemPan)
+
+        // 部品を長押し → 重なり・変形・編集・削除などのメニュー
+        objectLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleObjectLongPress(_:)))
+        objectLongPress.minimumPressDuration = 0.4
+        objectLongPress.delegate = self
+        canvasView.addGestureRecognizer(objectLongPress)
+
+        objectMenuInteraction = UIEditMenuInteraction(delegate: self)
+        view.addInteraction(objectMenuInteraction)
 
         loupe.isHidden = true
         loupe.onFrameChange = { [weak self] in
@@ -1898,15 +1876,18 @@ final class BoardViewController: UIViewController,
             canvasView.panGestureRecognizer.allowedTouchTypes = originalPanTouchTypes
             tap.allowedTouchTypes = fingerOnly
             itemPan.allowedTouchTypes = fingerOnly
+            objectLongPress.allowedTouchTypes = fingerOnly
         } else {
             // ペンOFF・閲覧モードでは Pencil も指と同じ扱いにする
             canvasView.panGestureRecognizer.allowedTouchTypes = fingerAndPencil
             tap.allowedTouchTypes = fingerAndPencil
             itemPan.allowedTouchTypes = fingerAndPencil
+            objectLongPress.allowedTouchTypes = fingerAndPencil
         }
 
         tap.isEnabled = !viewing
         itemPan.isEnabled = !viewing
+        objectLongPress.isEnabled = !viewing
 
         toolPicker.setVisible(drawEnabled, forFirstResponder: canvasView)
         if drawEnabled {
@@ -2082,10 +2063,24 @@ final class BoardViewController: UIViewController,
         selectedID = id
         updateSelectionOverlay()
         publishSelection()
+        if id != nil && !didShowMenuHint && !model.connectMode {
+            didShowMenuHint = true
+            setHint("部品を長押しすると、重なり・変形・編集・削除のメニューが出ます")
+        }
     }
 
-    private func resizeHandleCenter(_ item: BoardItem) -> CGPoint {
-        item.toWorld(CGPoint(x: item.frame.maxX, y: item.frame.maxY))
+    /// 四隅の番号（0 左上・1 右上・2 左下・3 右下）から、横と縦の向きを返す
+    private func cornerSigns(_ i: Int) -> (x: CGFloat, y: CGFloat) {
+        (x: (i % 2 == 0) ? -1 : 1, y: (i < 2) ? -1 : 1)
+    }
+
+    private func cornerCenter(_ item: BoardItem, _ i: Int) -> CGPoint {
+        let s = cornerSigns(i)
+        let local = CGPoint(
+            x: s.x < 0 ? item.frame.minX : item.frame.maxX,
+            y: s.y < 0 ? item.frame.minY : item.frame.maxY
+        )
+        return item.toWorld(local)
     }
 
     private func rotateHandleCenter(_ item: BoardItem) -> CGPoint {
@@ -2109,14 +2104,15 @@ final class BoardViewController: UIViewController,
     private func updateSelectionOverlay() {
         guard let item = selectedItem, !model.isViewing else {
             selectionView.isHidden = true
-            handleView.isHidden = true
             rotateHandleView.isHidden = true
+            for h in handleViews {
+                h.isHidden = true
+            }
             return
         }
         let z = max(0.01, canvasView.zoomScale)
         let isLocked = item.isLocked
         selectionView.isHidden = false
-        handleView.isHidden = isLocked
         rotateHandleView.isHidden = isLocked
         selectionView.layer.borderColor = (isLocked ? UIColor.systemOrange : UIColor.systemBlue).cgColor
         selectionView.layer.borderWidth = 2 / z
@@ -2126,12 +2122,14 @@ final class BoardViewController: UIViewController,
         selectionView.bounds = CGRect(x: 0, y: 0, width: item.frame.width + 6 / z, height: item.frame.height + 6 / z)
         selectionView.center = item.centerPoint
         selectionView.transform = CGAffineTransform(rotationAngle: item.angle)
-
-        positionHandle(handleView, at: resizeHandleCenter(item), zoom: z)
-        positionHandle(rotateHandleView, at: rotateHandleCenter(item), zoom: z)
-
         contentView.bringSubviewToFront(selectionView)
-        contentView.bringSubviewToFront(handleView)
+
+        for (i, h) in handleViews.enumerated() {
+            h.isHidden = isLocked
+            positionHandle(h, at: cornerCenter(item, i), zoom: z)
+            contentView.bringSubviewToFront(h)
+        }
+        positionHandle(rotateHandleView, at: rotateHandleCenter(item), zoom: z)
         contentView.bringSubviewToFront(rotateHandleView)
     }
 
@@ -2234,6 +2232,13 @@ final class BoardViewController: UIViewController,
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === objectLongPress {
+            // 部品の上を長押ししたときだけ反応する。何も無い所はペン部品の標準メニューに任せる
+            if model.isViewing {
+                return false
+            }
+            return hitItem(at: objectLongPress.location(in: contentView)) != nil
+        }
         guard gestureRecognizer === itemPan else { return true }
         if model.isViewing {
             return false
@@ -2248,7 +2253,8 @@ final class BoardViewController: UIViewController,
                 dragMode = .rotate
                 return true
             }
-            if isNear(start, resizeHandleCenter(sel)) {
+            for i in 0..<4 where isNear(start, cornerCenter(sel, i)) {
+                dragCorner = i
                 dragMode = .resize
                 return true
             }
@@ -2261,6 +2267,92 @@ final class BoardViewController: UIViewController,
         }
         dragMode = .none
         return false
+    }
+
+    /// 部品を長押ししている間は、ペン部品が持つ標準の長押しメニューを出させない
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard gestureRecognizer === objectLongPress else { return false }
+        if otherGestureRecognizer === tap || otherGestureRecognizer === itemPan {
+            return false
+        }
+        if otherGestureRecognizer === canvasView.drawingGestureRecognizer {
+            return false
+        }
+        return otherGestureRecognizer is UILongPressGestureRecognizer
+    }
+
+    @objc private func handleObjectLongPress(_ g: UILongPressGestureRecognizer) {
+        guard g.state == .began else { return }
+        guard let hit = hitItem(at: g.location(in: contentView)) else { return }
+        select(hit.id)
+        menuItemID = hit.id
+        let config = UIEditMenuConfiguration(identifier: nil, sourcePoint: g.location(in: view))
+        objectMenuInteraction.presentEditMenu(with: config)
+    }
+
+    func editMenuInteraction(
+        _ interaction: UIEditMenuInteraction,
+        menuFor configuration: UIEditMenuConfiguration,
+        suggestedActions: [UIMenuElement]
+    ) -> UIMenu? {
+        guard let id = menuItemID, let item = data.items.first(where: { $0.id == id }) else {
+            return nil
+        }
+        return objectMenu(for: item)
+    }
+
+    private func menuAction(_ title: String, destructive: Bool = false, _ handler: @escaping (BoardViewController) -> Void) -> UIAction {
+        UIAction(title: title, attributes: destructive ? [.destructive] : []) { [weak self] _ in
+            if let me = self {
+                handler(me)
+            }
+        }
+    }
+
+    /// 長押しで出す部品メニュー
+    private func objectMenu(for item: BoardItem) -> UIMenu {
+        let isMedia = (item.kind == .image || item.kind == .pdf)
+
+        let order = UIMenu(title: "重なり", children: [
+            menuAction("最前面へ") { $0.reorderSelection(.front) },
+            menuAction("一つ前へ") { $0.reorderSelection(.forward) },
+            menuAction("一つ後ろへ") { $0.reorderSelection(.backward) },
+            menuAction("最背面へ") { $0.reorderSelection(.back) }
+        ])
+
+        var transformItems: [UIMenuElement] = [
+            menuAction("右に90°回転") { $0.rotateSelection(byDegrees: 90) },
+            menuAction("左に90°回転") { $0.rotateSelection(byDegrees: -90) },
+            menuAction("回転を元に戻す") { $0.resetRotation() },
+            menuAction("左右反転") { $0.flipSelection(horizontal: true) },
+            menuAction("上下反転") { $0.flipSelection(horizontal: false) }
+        ]
+        if isMedia {
+            transformItems.append(menuAction("トリミング") { $0.cropSelection() })
+            transformItems.append(menuAction("トリミングを解除") { $0.resetCrop() })
+            let free = item.freeAspect ?? false
+            transformItems.append(menuAction(free ? "縦横比を固定する" : "縦横比の固定を外す") { $0.toggleFreeAspect() })
+        }
+        let transform = UIMenu(title: "変形", children: transformItems)
+
+        let edit = UIMenu(title: "編集", children: [
+            menuAction("コピー") { $0.copySelection() },
+            menuAction("カット") { $0.cutSelection() },
+            menuAction("貼り付け") { $0.pasteClipboard() },
+            menuAction("複製") { $0.duplicateSelection() }
+        ])
+
+        let other = UIMenu(title: "その他", children: [
+            menuAction(item.isLocked ? "ロック解除" : "ロック") { $0.toggleLockSelection() },
+            menuAction("接続を解除") { $0.disconnectSelection() }
+        ])
+
+        let delete = menuAction("削除", destructive: true) { $0.deleteSelection() }
+
+        return UIMenu(children: [order, transform, edit, other, delete])
     }
 
     @objc private func handleItemPan(_ g: UIPanGestureRecognizer) {
@@ -2285,20 +2377,27 @@ final class BoardViewController: UIViewController,
             } else if dragMode == .resize {
                 // 指の動きを、回転前の向きに直してから幅と高さに反映する
                 let a = dragStartRotation
+                let s = cornerSigns(dragCorner)
                 let d = BoardGeometry.rotateVector(t, by: -a)
-                var newW = max(40, w0 + d.x)
-                var newH = max(20, h0 + d.y)
+                let rawW = w0 + s.x * d.x
+                let rawH = h0 + s.y * d.y
+                var newW = max(40, rawW)
+                var newH = max(20, rawH)
                 let kind = data.items[index].kind
                 let keepAspect = (kind == .image || kind == .pdf) && !(data.items[index].freeAspect ?? false)
                 if keepAspect && w0 > 0 && h0 > 0 {
-                    let s = max(max((w0 + d.x) / w0, (h0 + d.y) / h0), 40 / w0)
-                    newW = w0 * s
-                    newH = h0 * s
+                    let k = max(max(rawW / w0, rawH / h0), 40 / w0)
+                    newW = w0 * k
+                    newH = h0 * k
                 }
-                // 左上の角が動かないように中心を求め直す
-                let topLeft = BoardGeometry.rotate(CGPoint(x: dragStartFrame.minX, y: dragStartFrame.minY), around: c0, by: a)
-                let half = BoardGeometry.rotateVector(CGPoint(x: newW / 2, y: newH / 2), by: a)
-                let nc = CGPoint(x: topLeft.x + half.x, y: topLeft.y + half.y)
+                // つかんだ角の反対側の角が動かないように、中心を求め直す
+                let fixedLocal = CGPoint(
+                    x: s.x < 0 ? dragStartFrame.maxX : dragStartFrame.minX,
+                    y: s.y < 0 ? dragStartFrame.maxY : dragStartFrame.minY
+                )
+                let fixed = BoardGeometry.rotate(fixedLocal, around: c0, by: a)
+                let half = BoardGeometry.rotateVector(CGPoint(x: s.x * newW / 2, y: s.y * newH / 2), by: a)
+                let nc = CGPoint(x: fixed.x + half.x, y: fixed.y + half.y)
                 data.items[index].frame = CGRect(x: nc.x - newW / 2, y: nc.y - newH / 2, width: newW, height: newH)
             } else if dragMode == .rotate {
                 let p = g.location(in: contentView)
