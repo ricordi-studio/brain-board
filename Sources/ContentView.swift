@@ -1875,6 +1875,22 @@ final class PDFTileView: UIView {
     }
 }
 
+extension UIResponder {
+    private static weak var capturedResponder: UIResponder?
+
+    /// いま入力を受けている部品を返す。
+    /// 投げ縄で囲んだ手書きのコピーや削除は、この部品に頼むと実行できる
+    static func currentFirstResponder() -> UIResponder? {
+        capturedResponder = nil
+        UIApplication.shared.sendAction(#selector(UIResponder.boardCaptureResponder(_:)), to: nil, from: nil, for: nil)
+        return capturedResponder
+    }
+
+    @objc private func boardCaptureResponder(_ sender: Any?) {
+        UIResponder.capturedResponder = self
+    }
+}
+
 /// ペン部品が持つ標準メニューのうち「Select All」「Insert Space」を出さないようにしたキャンバス
 final class BoardCanvasView: PKCanvasView {
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
@@ -2217,6 +2233,7 @@ final class BoardViewController: UIViewController,
     private var objectLongPress: UILongPressGestureRecognizer!
     private var objectMenuInteraction: UIEditMenuInteraction!
     private var menuItemID: UUID?
+    private var inkMenuElements: [UIMenuElement] = []
     private var didShowMenuHint = false
     private var dragBefore: BoardData?
     private var sceneIndex = -1
@@ -3401,7 +3418,11 @@ final class BoardViewController: UIViewController,
             if model.isViewing {
                 return false
             }
-            return hitItem(at: objectLongPress.location(in: contentView)) != nil
+            if hitItem(at: objectLongPress.location(in: contentView)) != nil {
+                return true
+            }
+            // 部品の無い所：ペンが使える状態なら、手書き用のメニューを出せるか後で確かめる
+            return model.penOn
         }
         guard gestureRecognizer === itemPan else { return true }
         if model.isViewing {
@@ -3450,13 +3471,62 @@ final class BoardViewController: UIViewController,
 
     @objc private func handleObjectLongPress(_ g: UILongPressGestureRecognizer) {
         guard g.state == .began else { return }
-        guard let hit = hitItem(at: g.location(in: contentView)) else { return }
         suppressSystemMenus()
-        activateLayer(of: hit)
-        select(hit.id)
-        menuItemID = hit.id
-        let config = UIEditMenuConfiguration(identifier: nil, sourcePoint: g.location(in: view))
+        let point = g.location(in: view)
+
+        if let hit = hitItem(at: g.location(in: contentView)) {
+            // 部品の上：部品メニュー
+            activateLayer(of: hit)
+            select(hit.id)
+            menuItemID = hit.id
+            inkMenuElements = []
+        } else {
+            // 部品の無い所：投げ縄で囲んだ手書きがあれば、手書き用のメニュー
+            menuItemID = nil
+            inkMenuElements = makeInkMenuElements()
+            if inkMenuElements.isEmpty {
+                return
+            }
+        }
+        let config = UIEditMenuConfiguration(identifier: nil, sourcePoint: point)
         objectMenuInteraction.presentEditMenu(with: config)
+    }
+
+    /// 投げ縄で囲んだ手書きに対して、いま実行できる操作だけを並べる。
+    /// ペン部品に「これは今できるか」を聞いて、できるものだけを日本語のメニューにする
+    private func makeInkMenuElements() -> [UIMenuElement] {
+        guard let responder = UIResponder.currentFirstResponder() else { return [] }
+        func can(_ action: Selector) -> Bool {
+            responder.target(forAction: action, withSender: nil) != nil
+        }
+        func item(_ title: String, _ action: Selector, destructive: Bool = false) -> UIAction {
+            UIAction(title: title, attributes: destructive ? [.destructive] : []) { _ in
+                UIApplication.shared.sendAction(action, to: nil, from: nil, for: nil)
+            }
+        }
+        let cutAction = #selector(UIResponderStandardEditActions.cut(_:))
+        let copyAction = #selector(UIResponderStandardEditActions.copy(_:))
+        let pasteAction = #selector(UIResponderStandardEditActions.paste(_:))
+        let deleteAction = #selector(UIResponderStandardEditActions.delete(_:))
+        let duplicateAction = #selector(UIResponderStandardEditActions.duplicate(_:))
+
+        var elements: [UIMenuElement] = []
+        if can(cutAction) {
+            elements.append(item("カット", cutAction))
+        }
+        if can(copyAction) {
+            elements.append(item("コピー", copyAction))
+        }
+        if can(duplicateAction) {
+            elements.append(item("複製", duplicateAction))
+        }
+        if can(pasteAction) {
+            elements.append(item("手書きを貼り付け", pasteAction))
+        }
+        if can(deleteAction) {
+            elements.append(item("削除", deleteAction, destructive: true))
+        }
+        return elements
     }
 
     func editMenuInteraction(
@@ -3464,10 +3534,13 @@ final class BoardViewController: UIViewController,
         menuFor configuration: UIEditMenuConfiguration,
         suggestedActions: [UIMenuElement]
     ) -> UIMenu? {
-        guard let id = menuItemID, let item = data.items.first(where: { $0.id == id }) else {
-            return nil
+        if let id = menuItemID, let item = data.items.first(where: { $0.id == id }) {
+            return objectMenu(for: item)
         }
-        return objectMenu(for: item)
+        if !inkMenuElements.isEmpty {
+            return UIMenu(children: inkMenuElements)
+        }
+        return nil
     }
 
     private func menuAction(_ title: String, destructive: Bool = false, _ handler: @escaping (BoardViewController) -> Void) -> UIAction {
