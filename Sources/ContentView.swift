@@ -6,7 +6,12 @@ import UniformTypeIdentifiers
 import Combine
 
 // ============================================================
-// 閲覧モード付きボード 第4版（部品の操作を強化）
+// 閲覧モード付きボード 第5版（レイヤー）
+// ・レイヤーの追加 / 削除 / 並べ替え / 表示切替 / 名前変更
+// ・各レイヤーが手書きと部品の両方を持つ。描き込むのは「作業レイヤー」1枚
+// ・重なり順の操作は同じレイヤーの中だけで効く
+// --- 以下は第4版まで ---
+// ・回転、反転、縦横の自由な伸縮、トリミング、四隅のつまみ、長押しメニュー
 // ・回転、反転、縦横の自由な伸縮、トリミング
 // ・コピー / カット / 貼り付け、重なり順4種
 // ・PDFも写真と同じ普通の部品として扱う
@@ -80,6 +85,14 @@ struct BoardItem: Codable, Identifiable, Equatable {
     var flipV: Bool? = nil
     var crop: CGRect? = nil
     var freeAspect: Bool? = nil
+    // 第5版で追加。どのレイヤーに属するか
+    var layer: UUID? = nil
+}
+
+struct BoardLayer: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var visible: Bool = true
 }
 
 enum BoardGeometry {
@@ -180,6 +193,29 @@ struct BoardData: Codable, Equatable {
     var showGrid: Bool = true
     // 第3版で追加。nil のボードは旧キャンバス（6000×6000）の座標
     var canvasVersion: Int? = nil
+    // 第5版で追加。配列の先頭がいちばん下、末尾がいちばん上のレイヤー
+    var layers: [BoardLayer]? = nil
+    var activeLayer: UUID? = nil
+}
+
+extension BoardData {
+    var layerList: [BoardLayer] {
+        layers ?? []
+    }
+
+    /// 部品が属するレイヤー。記録が無い・消えたレイヤーを指している場合は、いちばん下のレイヤー扱い
+    func layerID(of item: BoardItem) -> UUID? {
+        let list = layerList
+        if let l = item.layer, list.contains(where: { $0.id == l }) {
+            return l
+        }
+        return list.first?.id
+    }
+
+    func isLayerVisible(_ id: UUID?) -> Bool {
+        guard let id = id else { return true }
+        return layerList.first(where: { $0.id == id })?.visible ?? true
+    }
 }
 
 struct BoardMeta: Codable, Identifiable, Equatable {
@@ -299,6 +335,26 @@ enum BoardStore {
 
     static func saveDrawing(_ drawing: PKDrawing, id: UUID) {
         try? drawing.dataRepresentation().write(to: fileURL("drawing.data", board: id), options: .atomic)
+    }
+
+    static func inkURL(_ layer: UUID, board: UUID) -> URL {
+        fileURL("ink-" + layer.uuidString + ".data", board: board)
+    }
+
+    static func loadInk(_ layer: UUID, board: UUID) -> PKDrawing {
+        guard let d = try? Data(contentsOf: inkURL(layer, board: board)),
+              let drawing = try? PKDrawing(data: d) else {
+            return PKDrawing()
+        }
+        return drawing
+    }
+
+    static func saveInk(_ drawing: PKDrawing, layer: UUID, board: UUID) {
+        try? drawing.dataRepresentation().write(to: inkURL(layer, board: board), options: .atomic)
+    }
+
+    static func deleteInk(_ layer: UUID, board: UUID) {
+        try? FileManager.default.removeItem(at: inkURL(layer, board: board))
     }
 
     static func deleteBoard(_ id: UUID) {
@@ -629,6 +685,10 @@ enum BoardRenderer {
                   let b = data.items.first(where: { $0.id == con.to }) else {
                 continue
             }
+            // 隠したレイヤーの部品につながる線は描かない
+            if !data.isLayerVisible(data.layerID(of: a)) || !data.isLayerVisible(data.layerID(of: b)) {
+                continue
+            }
             let ca = CGPoint(x: a.frame.midX, y: a.frame.midY)
             let cb = CGPoint(x: b.frame.midX, y: b.frame.midY)
             path.move(to: edgePoint(a.frame, toward: cb))
@@ -664,7 +724,27 @@ enum BoardRenderer {
     }
 
     /// 呼び出し側で「原稿の座標 = 描画先の座標」になるよう変換済みであること
-    static func drawContent(in rect: CGRect, ink: UIImage?, data: BoardData, images: [String: UIImage], board: UUID?, fastPDF: Bool) {
+    /// 表示中のレイヤーの手書きを、レイヤーごとの画像にする
+    static func inkImages(_ drawings: [UUID: PKDrawing], data: BoardData, rect: CGRect, scale: CGFloat) -> [UUID: UIImage] {
+        var result: [UUID: UIImage] = [:]
+        for (id, drawing) in drawings where data.isLayerVisible(id) {
+            if let image = inkImage(drawing, rect: rect, scale: scale) {
+                result[id] = image
+            }
+        }
+        return result
+    }
+
+    private static func drawItem(_ item: BoardItem, images: [String: UIImage], board: UUID?, fastPDF: Bool) {
+        var img: UIImage?
+        if let ref = item.fileRef {
+            img = images[ref]
+        }
+        ItemRenderer.draw(item, in: item.frame, image: img, board: board, fastPDF: fastPDF)
+    }
+
+    /// 下のレイヤーから順に「部品 → 手書き」を重ねて描く
+    static func drawContent(in rect: CGRect, inks: [UUID: UIImage], data: BoardData, images: [String: UIImage], board: UUID?, fastPDF: Bool) {
         if data.showGrid {
             drawGrid(in: rect)
         }
@@ -672,18 +752,27 @@ enum BoardRenderer {
         UIColor(white: 0.4, alpha: 1).setStroke()
         cons.lineWidth = 2
         cons.stroke()
-        for item in data.items where item.visualBounds.intersects(rect) {
-            var img: UIImage?
-            if let ref = item.fileRef {
-                img = images[ref]
+
+        let layers = data.layerList
+        if layers.isEmpty {
+            for item in data.items where item.visualBounds.intersects(rect) {
+                drawItem(item, images: images, board: board, fastPDF: fastPDF)
             }
-            ItemRenderer.draw(item, in: item.frame, image: img, board: board, fastPDF: fastPDF)
+            for (_, ink) in inks {
+                ink.draw(in: rect)
+            }
+            return
         }
-        ink?.draw(in: rect)
+        for layer in layers where layer.visible {
+            for item in data.items where data.layerID(of: item) == layer.id && item.visualBounds.intersects(rect) {
+                drawItem(item, images: images, board: board, fastPDF: fastPDF)
+            }
+            inks[layer.id]?.draw(in: rect)
+        }
     }
 
-    static func image(rect: CGRect, scale: CGFloat, drawing: PKDrawing, data: BoardData, images: [String: UIImage], board: UUID?, fastPDF: Bool = false) -> UIImage {
-        let ink = inkImage(drawing, rect: rect, scale: scale)
+    static func image(rect: CGRect, scale: CGFloat, drawings: [UUID: PKDrawing], data: BoardData, images: [String: UIImage], board: UUID?, fastPDF: Bool = false) -> UIImage {
+        let inks = inkImages(drawings, data: data, rect: rect, scale: scale)
         let size = CGSize(width: max(1, rect.width * scale), height: max(1, rect.height * scale))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -695,19 +784,19 @@ enum BoardRenderer {
             let c = ctx.cgContext
             c.scaleBy(x: scale, y: scale)
             c.translateBy(x: -rect.minX, y: -rect.minY)
-            drawContent(in: rect, ink: ink, data: data, images: images, board: board, fastPDF: fastPDF)
+            drawContent(in: rect, inks: inks, data: data, images: images, board: board, fastPDF: fastPDF)
         }
     }
 
-    static func pdf(rect: CGRect, drawing: PKDrawing, data: BoardData, images: [String: UIImage], board: UUID?) -> Data {
-        let ink = inkImage(drawing, rect: rect, scale: 3)
+    static func pdf(rect: CGRect, drawings: [UUID: PKDrawing], data: BoardData, images: [String: UIImage], board: UUID?) -> Data {
+        let inks = inkImages(drawings, data: data, rect: rect, scale: 3)
         let page = CGRect(origin: .zero, size: rect.size)
         let renderer = UIGraphicsPDFRenderer(bounds: page)
         return renderer.pdfData { ctx in
             ctx.beginPage()
             let c = ctx.cgContext
             c.translateBy(x: -rect.minX, y: -rect.minY)
-            drawContent(in: rect, ink: ink, data: data, images: images, board: board, fastPDF: false)
+            drawContent(in: rect, inks: inks, data: data, images: images, board: board, fastPDF: false)
         }
     }
 }
@@ -732,6 +821,8 @@ final class BoardModel: ObservableObject {
     @Published var selectedKind: ItemKind? = nil
     @Published var selectedLocked = false
     @Published var selectedFreeAspect = false
+    @Published var layers: [BoardLayer] = []
+    @Published var activeLayerID: UUID? = nil
     @Published var hint: String? = nil
 
     weak var controller: BoardViewController?
@@ -778,6 +869,11 @@ struct ContentView: View {
     @State private var showBoards = false
     @State private var showRename = false
     @State private var renameText = ""
+    @State private var showLayers = false
+
+    private var activeLayerName: String {
+        model.layers.first(where: { $0.id == model.activeLayerID })?.name ?? "レイヤー"
+    }
 
     var body: some View {
         ZStack {
@@ -815,6 +911,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showBoards) {
             BoardListView(model: model, isPresented: $showBoards)
+        }
+        .sheet(isPresented: $showLayers) {
+            LayerListView(model: model, isPresented: $showLayers)
         }
         .alert("ボード名を変更", isPresented: $showRename) {
             TextField("名前", text: $renameText)
@@ -1029,6 +1128,23 @@ struct ContentView: View {
     // 右下：コネクタ・ドット方眼
     private var bottomRight: some View {
         HStack(spacing: 4) {
+            // 作業レイヤーの名前。タップでレイヤー一覧を開く
+            Button {
+                showLayers = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "square.3.layers.3d")
+                        .font(.system(size: 18))
+                    Text(activeLayerName)
+                        .font(.subheadline)
+                        .lineLimit(1)
+                        .frame(maxWidth: 120)
+                }
+                .frame(height: 36)
+                .padding(.horizontal, 8)
+                .foregroundColor(.primary)
+            }
+            Divider().frame(height: 24)
             if !model.isViewing {
                 IconButton(symbol: "point.3.connected.trianglepath.dotted", active: model.connectMode) {
                     model.connectMode.toggle()
@@ -1125,6 +1241,114 @@ struct BoardListView: View {
                         isPresented = false
                     }
                 }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+/// レイヤー一覧。上にあるものほど手前に表示される
+struct LayerListView: View {
+    @ObservedObject var model: BoardModel
+    @Binding var isPresented: Bool
+    @State private var editMode = EditMode.inactive
+    @State private var renameTarget: UUID?
+    @State private var renameText = ""
+    @State private var showRename = false
+    @State private var deleteTarget: BoardLayer?
+    @State private var showDelete = false
+
+    private var shown: [BoardLayer] {
+        Array(model.layers.reversed())
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section(footer: Text("上にあるレイヤーほど手前に表示されます。チェックの付いたレイヤーが、いま描き込むレイヤーです。部品をタップすると、その部品のレイヤーに自動で切り替わります。")) {
+                    ForEach(shown) { layer in
+                        HStack(spacing: 12) {
+                            Button {
+                                model.controller?.toggleLayerVisible(layer.id)
+                            } label: {
+                                Image(systemName: layer.visible ? "eye" : "eye.slash")
+                                    .frame(width: 30, height: 30)
+                            }
+                            .buttonStyle(.borderless)
+
+                            Button {
+                                model.controller?.setActiveLayer(layer.id)
+                            } label: {
+                                HStack {
+                                    Text(layer.name)
+                                        .foregroundColor(layer.visible ? Color.primary : Color.secondary)
+                                    Spacer()
+                                    if layer.id == model.activeLayerID {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+
+                            Menu {
+                                Button("名前を変更") {
+                                    renameTarget = layer.id
+                                    renameText = layer.name
+                                    showRename = true
+                                }
+                                Button("削除", role: .destructive) {
+                                    deleteTarget = layer
+                                    showDelete = true
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .frame(width: 30, height: 30)
+                            }
+                        }
+                    }
+                    .onMove { from, to in
+                        var list = shown
+                        list.move(fromOffsets: from, toOffset: to)
+                        model.controller?.setLayerOrder(list.reversed().map { $0.id })
+                    }
+                }
+            }
+            .environment(\.editMode, $editMode)
+            .navigationTitle("レイヤー")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("閉じる") {
+                        isPresented = false
+                    }
+                }
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button(editMode == .active ? "完了" : "並べ替え") {
+                        editMode = (editMode == .active) ? .inactive : .active
+                    }
+                    Button("追加") {
+                        model.controller?.addLayer()
+                    }
+                }
+            }
+            .alert("レイヤー名を変更", isPresented: $showRename) {
+                TextField("名前", text: $renameText)
+                Button("変更") {
+                    if let id = renameTarget {
+                        model.controller?.renameLayer(id, name: renameText)
+                    }
+                }
+                Button("キャンセル", role: .cancel) {}
+            }
+            .alert("レイヤーを削除しますか？", isPresented: $showDelete) {
+                Button("削除", role: .destructive) {
+                    if let layer = deleteTarget {
+                        model.controller?.deleteLayer(layer.id)
+                    }
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("「\(deleteTarget?.name ?? "")」の手書きと部品がすべて消えます。この操作は取り消せません。")
             }
         }
         .navigationViewStyle(.stack)
@@ -1244,6 +1468,73 @@ final class PDFTileView: UIView {
         ctx.clip(to: area)
         ItemRenderer.drawPDF(page, in: ItemRenderer.fullRect(for: area, crop: crop), ctx: ctx)
         ctx.restoreGState()
+    }
+}
+
+/// 作業レイヤー以外の手書きを表示するビュー（表示専用）。
+/// タイル描画なので、拡大してもくっきり見える
+final class InkTileView: UIView {
+    private static let renderLock = NSLock()
+    private let lock = NSLock()
+    private var drawing = PKDrawing()
+    private var origin = CGPoint.zero
+
+    override class var layerClass: AnyClass {
+        CATiledLayer.self
+    }
+
+    init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        isOpaque = false
+        backgroundColor = .clear
+        if let tiled = layer as? CATiledLayer {
+            tiled.levelsOfDetail = 8
+            tiled.levelsOfDetailBias = 3
+            tiled.tileSize = CGSize(width: 512, height: 512)
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) は使いません")
+    }
+
+    /// 手書きを差し替える。ビューは手書きのある範囲だけを覆う
+    func setDrawing(_ newDrawing: PKDrawing) {
+        let b = newDrawing.bounds
+        let valid = !newDrawing.strokes.isEmpty && !b.isNull && !b.isInfinite && !b.isEmpty
+        let area = valid ? b.insetBy(dx: -40, dy: -40).integral : CGRect.zero
+        lock.lock()
+        drawing = newDrawing
+        origin = area.origin
+        lock.unlock()
+        transform = .identity
+        frame = area
+        layer.setNeedsDisplay()
+    }
+
+    override func draw(_ layer: CALayer, in ctx: CGContext) {
+        lock.lock()
+        let current = drawing
+        let o = origin
+        lock.unlock()
+        guard !current.strokes.isEmpty else { return }
+        let box = ctx.boundingBoxOfClipPath
+        guard box.width > 0, box.height > 0 else { return }
+        let scale = min(max(abs(ctx.ctm.a), 0.05), 8)
+        let rect = box.offsetBy(dx: o.x, dy: o.y)
+
+        var image: UIImage?
+        InkTileView.renderLock.lock()
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            image = current.image(from: rect, scale: scale)
+        }
+        InkTileView.renderLock.unlock()
+
+        guard let tile = image else { return }
+        UIGraphicsPushContext(ctx)
+        tile.draw(in: box)
+        UIGraphicsPopContext()
     }
 }
 
@@ -1476,6 +1767,13 @@ final class BoardViewController: UIViewController,
     private let rotateHandleView = UIView()
     private var itemViews: [UUID: ItemView] = [:]
     private var pdfViews: [UUID: PDFTileView] = [:]
+    private var inkViews: [UUID: InkTileView] = [:]
+
+    // 作業レイヤーより上のレイヤーを載せる板。PencilKit の線よりも手前に置く
+    private let topView = UIView()
+    // レイヤーごとの手書き。作業レイヤーの分は canvasView が最新を持つ
+    private var drawings: [UUID: PKDrawing] = [:]
+    private let fallbackLayerID = UUID()
 
     private var tap: UITapGestureRecognizer!
     private var itemPan: UIPanGestureRecognizer!
@@ -1560,6 +1858,14 @@ final class BoardViewController: UIViewController,
         contentView.isUserInteractionEnabled = false
         canvasView.insertSubview(contentView, at: 0)
 
+        // 上のレイヤー用の板。触れない透明な板なので、描く・動かす操作はそのまま下へ通る
+        topView.bounds = CGRect(origin: .zero, size: canvasSize)
+        topView.layer.anchorPoint = .zero
+        topView.layer.position = .zero
+        topView.backgroundColor = .clear
+        topView.isUserInteractionEnabled = false
+        canvasView.addSubview(topView)
+
         gridView.frame = contentView.bounds
         gridView.isUserInteractionEnabled = false
         gridView.backgroundColor = UIColor(patternImage: Self.gridTile())
@@ -1575,7 +1881,7 @@ final class BoardViewController: UIViewController,
         selectionView.backgroundColor = .clear
         selectionView.layer.borderColor = UIColor.systemBlue.cgColor
         selectionView.isHidden = true
-        contentView.addSubview(selectionView)
+        topView.addSubview(selectionView)
 
         // 四隅のサイズ変更つまみ（白丸）。順に 左上・右上・左下・右下
         for _ in 0..<4 {
@@ -1584,7 +1890,7 @@ final class BoardViewController: UIViewController,
             h.backgroundColor = .white
             h.layer.borderColor = UIColor.systemBlue.cgColor
             h.isHidden = true
-            contentView.addSubview(h)
+            topView.addSubview(h)
             handleViews.append(h)
         }
 
@@ -1593,7 +1899,7 @@ final class BoardViewController: UIViewController,
         rotateHandleView.backgroundColor = .systemBlue
         rotateHandleView.layer.borderColor = UIColor.white.cgColor
         rotateHandleView.isHidden = true
-        contentView.addSubview(rotateHandleView)
+        topView.addSubview(rotateHandleView)
 
         // 指（ペンOFF時は Pencil も）で部品を選ぶ・動かす
         tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
@@ -1701,6 +2007,21 @@ final class BoardViewController: UIViewController,
         load(boardID: latest.id)
     }
 
+    /// いま描き込むレイヤー
+    private var activeLayerID: UUID {
+        if let a = data.activeLayer, data.layerList.contains(where: { $0.id == a }) {
+            return a
+        }
+        return data.layerList.first?.id ?? fallbackLayerID
+    }
+
+    /// 全レイヤーの手書き（作業レイヤーは画面上の最新を使う）
+    private func currentDrawings() -> [UUID: PKDrawing] {
+        var all = drawings
+        all[activeLayerID] = canvasView.drawing
+        return all
+    }
+
     private func load(boardID id: UUID) {
         boardID = id
         selectedID = nil
@@ -1715,12 +2036,13 @@ final class BoardViewController: UIViewController,
             }
         }
 
-        var drawing = BoardStore.loadDrawing(id)
+        // 第4版までの手書き（1枚だけ）。レイヤー導入後は読むだけで、書き換えない
+        var legacy = BoardStore.loadDrawing(id)
         if data.canvasVersion == nil {
             // 旧キャンバス（6000×6000）のデータを、新しい広いキャンバスの中央へ1回だけ移す
             let shift = (canvasSize.width - legacyCanvasSide) / 2
-            if !drawing.strokes.isEmpty {
-                drawing = drawing.transformed(using: CGAffineTransform(translationX: shift, y: shift))
+            if !legacy.strokes.isEmpty {
+                legacy = legacy.transformed(using: CGAffineTransform(translationX: shift, y: shift))
             }
             for i in data.items.indices {
                 data.items[i].frame.origin.x += shift
@@ -1731,10 +2053,51 @@ final class BoardViewController: UIViewController,
                 data.scenes[i].center.y += shift
             }
             data.canvasVersion = 2
-            BoardStore.saveDrawing(drawing, id: id)
+            BoardStore.saveDrawing(legacy, id: id)
             BoardStore.saveData(data, id: id)
         }
-        canvasView.drawing = drawing
+
+        if data.layerList.isEmpty {
+            // レイヤーの無いボードは、今ある内容をそのまま「レイヤー 1」に入れる。
+            // 元の手書きファイル（drawing.data）は消さずに残す
+            let first = BoardLayer(name: "レイヤー 1")
+            data.layers = [first]
+            data.activeLayer = first.id
+            for i in data.items.indices {
+                data.items[i].layer = first.id
+            }
+            BoardStore.saveInk(legacy, layer: first.id, board: id)
+            BoardStore.saveData(data, id: id)
+        }
+
+        // レイヤーの記録が無い部品は、いちばん下のレイヤーに所属させておく
+        var fixedLayers = false
+        for i in data.items.indices {
+            let resolved = data.layerID(of: data.items[i])
+            if data.items[i].layer != resolved {
+                data.items[i].layer = resolved
+                fixedLayers = true
+            }
+        }
+        if data.activeLayer != activeLayerID {
+            data.activeLayer = activeLayerID
+            fixedLayers = true
+        }
+        if var list = data.layers, let i = list.firstIndex(where: { $0.id == activeLayerID }), !list[i].visible {
+            list[i].visible = true
+            data.layers = list
+            fixedLayers = true
+        }
+        if fixedLayers {
+            BoardStore.saveData(data, id: id)
+        }
+
+        drawings = [:]
+        for layer in data.layerList {
+            drawings[layer.id] = BoardStore.loadInk(layer.id, board: id)
+        }
+
+        canvasView.drawing = drawings[activeLayerID] ?? PKDrawing()
         canvasView.undoManager?.removeAllActions()
 
         for (_, v) in itemViews {
@@ -1745,10 +2108,16 @@ final class BoardViewController: UIViewController,
             v.removeFromSuperview()
         }
         pdfViews = [:]
+        for (_, v) in inkViews {
+            v.removeFromSuperview()
+        }
+        inkViews = [:]
 
         updateGridVisibility()
+        rebuildInkViews()
         refreshItems()
         publishBoardState()
+        publishLayers()
 
         if didInitialLayout {
             centerOnContent()
@@ -1781,12 +2150,227 @@ final class BoardViewController: UIViewController,
     private func saveNow() {
         saveWorkItem?.cancel()
         guard let id = boardID else { return }
-        BoardStore.saveDrawing(canvasView.drawing, id: id)
+        // 手書きは作業レイヤーの分だけ書く（他のレイヤーは切り替え時に保存済み）
+        let active = activeLayerID
+        let ink = canvasView.drawing
+        drawings[active] = ink
+        BoardStore.saveInk(ink, layer: active, board: id)
         BoardStore.saveData(data, id: id)
         if let i = boards.firstIndex(where: { $0.id == id }) {
             boards[i].modified = Date()
             BoardStore.saveIndex(boards)
         }
+    }
+
+    // MARK: レイヤー
+
+    private func publishLayers() {
+        let list = data.layerList
+        if model.layers != list {
+            model.layers = list
+        }
+        let active = activeLayerID
+        if model.activeLayerID != active {
+            model.activeLayerID = active
+        }
+    }
+
+    /// 作業レイヤー以外の手書きを表示するビューを作り直す
+    private func rebuildInkViews() {
+        let layers = data.layerList
+        let active = activeLayerID
+        let ids = Set(layers.map { $0.id })
+        for (id, v) in inkViews where !ids.contains(id) || id == active {
+            v.removeFromSuperview()
+            inkViews[id] = nil
+        }
+        for layer in layers where layer.id != active {
+            let ink = drawings[layer.id] ?? PKDrawing()
+            if ink.strokes.isEmpty {
+                if let v = inkViews[layer.id] {
+                    v.removeFromSuperview()
+                    inkViews[layer.id] = nil
+                }
+                continue
+            }
+            let v: InkTileView
+            if let existing = inkViews[layer.id] {
+                v = existing
+            } else {
+                v = InkTileView()
+                inkViews[layer.id] = v
+            }
+            v.setDrawing(ink)
+        }
+    }
+
+    /// レイヤーの順番どおりにビューを重ね直す。
+    /// 作業レイヤーまでは PencilKit の線の下、それより上のレイヤーは線の手前に置く
+    private func arrangeViews() {
+        let layers = data.layerList
+        let active = activeLayerID
+        let activeIndex = layers.firstIndex(where: { $0.id == active }) ?? 0
+        var byLayer: [UUID: [BoardItem]] = [:]
+        for item in data.items {
+            if let lid = data.layerID(of: item) {
+                byLayer[lid, default: []].append(item)
+            }
+        }
+        for (index, layer) in layers.enumerated() {
+            let container: UIView = (index <= activeIndex) ? contentView : topView
+            for item in byLayer[layer.id] ?? [] {
+                var target: UIView?
+                if let v = itemViews[item.id] {
+                    target = v
+                } else if let p = pdfViews[item.id] {
+                    target = p
+                }
+                guard let v = target else { continue }
+                v.isHidden = !layer.visible
+                if layer.visible {
+                    // 同じ親に付け直すと、いちばん手前へ移る。順に付け直すことで並びを作る
+                    container.addSubview(v)
+                }
+            }
+            if let ink = inkViews[layer.id] {
+                ink.isHidden = !layer.visible
+                if layer.visible {
+                    container.addSubview(ink)
+                }
+            }
+        }
+        topView.bringSubviewToFront(selectionView)
+        for h in handleViews {
+            topView.bringSubviewToFront(h)
+        }
+        topView.bringSubviewToFront(rotateHandleView)
+    }
+
+    /// レイヤーを操作した後の共通処理。取り消し履歴は、レイヤー構成が変わると食い違うので消す
+    private func layersChanged() {
+        canvasView.undoManager?.removeAllActions()
+        rebuildInkViews()
+        refreshItems()
+        publishLayers()
+        saveNow()
+    }
+
+    func setActiveLayer(_ id: UUID) {
+        switchActiveLayer(to: id, announce: false)
+    }
+
+    private func switchActiveLayer(to id: UUID, announce: Bool) {
+        guard id != activeLayerID, var list = data.layers,
+              let i = list.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        // いまの作業レイヤーの手書きを保存してから切り替える
+        saveNow()
+        list[i].visible = true
+        data.layers = list
+        data.activeLayer = id
+        select(nil)
+        canvasView.drawing = drawings[id] ?? PKDrawing()
+        layersChanged()
+        if announce {
+            setHint("「\(list[i].name)」に切り替えました")
+        }
+    }
+
+    func addLayer() {
+        saveNow()
+        var list = data.layerList
+        let layer = BoardLayer(name: "レイヤー \(list.count + 1)")
+        list.append(layer)
+        data.layers = list
+        data.activeLayer = layer.id
+        drawings[layer.id] = PKDrawing()
+        select(nil)
+        canvasView.drawing = PKDrawing()
+        layersChanged()
+        setHint("「\(layer.name)」を追加しました")
+    }
+
+    func deleteLayer(_ id: UUID) {
+        var list = data.layerList
+        guard let index = list.firstIndex(where: { $0.id == id }) else { return }
+        guard list.count > 1 else {
+            setHint("最後の1枚は削除できません")
+            return
+        }
+        saveNow()
+        let wasActive = (id == activeLayerID)
+
+        // このレイヤーの部品と、そこにつながる線を消す
+        let removed = Set(data.items.filter { data.layerID(of: $0) == id }.map { $0.id })
+        data.items.removeAll { removed.contains($0.id) }
+        data.connectors.removeAll { removed.contains($0.from) || removed.contains($0.to) }
+
+        list.remove(at: index)
+        drawings[id] = nil
+        if let board = boardID {
+            BoardStore.deleteInk(id, board: board)
+        }
+
+        if wasActive {
+            let next = min(index, list.count - 1)
+            list[next].visible = true
+            data.layers = list
+            data.activeLayer = list[next].id
+            canvasView.drawing = drawings[list[next].id] ?? PKDrawing()
+        } else {
+            data.layers = list
+        }
+        select(nil)
+        layersChanged()
+    }
+
+    func renameLayer(_ id: UUID, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var list = data.layers,
+              let i = list.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        list[i].name = trimmed
+        data.layers = list
+        publishLayers()
+        scheduleSave()
+    }
+
+    func toggleLayerVisible(_ id: UUID) {
+        guard let current = data.layerList.first(where: { $0.id == id }) else { return }
+        if current.visible && id == activeLayerID {
+            // 描き込み中のレイヤーを隠すときは、先に別の表示中レイヤーへ移る
+            guard let other = data.layerList.last(where: { $0.id != id && $0.visible }) else {
+                setHint("表示中のレイヤーが1枚だけなので隠せません")
+                return
+            }
+            switchActiveLayer(to: other.id, announce: false)
+        }
+        guard var list = data.layers, let i = list.firstIndex(where: { $0.id == id }) else { return }
+        list[i].visible = !current.visible
+        data.layers = list
+        select(nil)
+        layersChanged()
+    }
+
+    /// 並べ替え。ids は下のレイヤーから順
+    func setLayerOrder(_ ids: [UUID]) {
+        let list = data.layerList
+        var reordered: [BoardLayer] = []
+        for id in ids {
+            if let layer = list.first(where: { $0.id == id }) {
+                reordered.append(layer)
+            }
+        }
+        // 念のため、渡されなかったレイヤーがあれば末尾に残す
+        for layer in list where !reordered.contains(where: { $0.id == layer.id }) {
+            reordered.append(layer)
+        }
+        guard reordered.count == list.count else { return }
+        saveNow()
+        data.layers = reordered
+        layersChanged()
     }
 
     func newBoard() {
@@ -2003,11 +2587,9 @@ final class BoardViewController: UIViewController,
                 } else {
                     p = PDFTileView(frame: item.frame, ref: item.fileRef, page: item.page ?? 0, board: boardID)
                     pdfViews[item.id] = p
-                    contentView.addSubview(p)
                 }
                 p.setCrop(item.cropRect)
                 place(p, for: item)
-                contentView.bringSubviewToFront(p)
                 continue
             }
 
@@ -2021,18 +2603,18 @@ final class BoardViewController: UIViewController,
                     self?.images[ref]
                 }
                 itemViews[item.id] = v
-                contentView.addSubview(v)
             }
             if v.item != item {
                 v.item = item
             }
             place(v, for: item)
-            contentView.bringSubviewToFront(v)
             v.updateScale(zoom: zoom, screenScale: screenScale)
         }
         if let sel = selectedID, !ids.contains(sel) {
             selectedID = nil
         }
+        // 親ビューへの取り付けと重なり順は、レイヤー順に合わせてここでまとめて行う
+        arrangeViews()
         updateConnectors()
         updateSelectionOverlay()
         publishSelection()
@@ -2122,30 +2704,44 @@ final class BoardViewController: UIViewController,
         selectionView.bounds = CGRect(x: 0, y: 0, width: item.frame.width + 6 / z, height: item.frame.height + 6 / z)
         selectionView.center = item.centerPoint
         selectionView.transform = CGAffineTransform(rotationAngle: item.angle)
-        contentView.bringSubviewToFront(selectionView)
+        topView.bringSubviewToFront(selectionView)
 
         for (i, h) in handleViews.enumerated() {
             h.isHidden = isLocked
             positionHandle(h, at: cornerCenter(item, i), zoom: z)
-            contentView.bringSubviewToFront(h)
+            topView.bringSubviewToFront(h)
         }
         positionHandle(rotateHandleView, at: rotateHandleCenter(item), zoom: z)
-        contentView.bringSubviewToFront(rotateHandleView)
+        topView.bringSubviewToFront(rotateHandleView)
     }
 
 
-    private func hitItem(at p: CGPoint, includeLocked: Bool = true) -> BoardItem? {
+    /// 指の位置にある部品を、手前のレイヤーから順に探す。隠したレイヤーは対象外
+    private func hitItem(at p: CGPoint, includeLocked: Bool = true, activeOnly: Bool = false) -> BoardItem? {
         let slop = 8 / max(0.01, canvasView.zoomScale)
-        for item in data.items.reversed() {
-            if !includeLocked && item.isLocked {
+        let active = activeLayerID
+        for layer in data.layerList.reversed() where layer.visible {
+            if activeOnly && layer.id != active {
                 continue
             }
-            // 回転している部品は、回転前の座標に直してから当たり判定する
-            if item.frame.insetBy(dx: -slop, dy: -slop).contains(item.toLocal(p)) {
-                return item
+            for item in data.items.reversed() where data.layerID(of: item) == layer.id {
+                if !includeLocked && item.isLocked {
+                    continue
+                }
+                // 回転している部品は、回転前の座標に直してから当たり判定する
+                if item.frame.insetBy(dx: -slop, dy: -slop).contains(item.toLocal(p)) {
+                    return item
+                }
             }
         }
         return nil
+    }
+
+    /// 別のレイヤーの部品に触れたら、そのレイヤーを作業レイヤーにする
+    private func activateLayer(of item: BoardItem) {
+        if let lid = data.layerID(of: item), lid != activeLayerID {
+            switchActiveLayer(to: lid, announce: true)
+        }
     }
 
     // MARK: タップ・ドラッグ
@@ -2153,6 +2749,9 @@ final class BoardViewController: UIViewController,
     @objc private func handleTap(_ g: UITapGestureRecognizer) {
         let p = g.location(in: contentView)
         let hit = hitItem(at: p)
+        if let touched = hit {
+            activateLayer(of: touched)
+        }
 
         if model.connectMode {
             guard let target = hit else {
@@ -2260,7 +2859,7 @@ final class BoardViewController: UIViewController,
             }
         }
         // ロック中の部品はつかまない。その上では普通にスクロールできる
-        if let hit = hitItem(at: start, includeLocked: false) {
+        if let hit = hitItem(at: start, includeLocked: false, activeOnly: true) {
             select(hit.id)
             dragMode = .move
             return true
@@ -2287,6 +2886,7 @@ final class BoardViewController: UIViewController,
     @objc private func handleObjectLongPress(_ g: UILongPressGestureRecognizer) {
         guard g.state == .began else { return }
         guard let hit = hitItem(at: g.location(in: contentView)) else { return }
+        activateLayer(of: hit)
         select(hit.id)
         menuItemID = hit.id
         let config = UIEditMenuConfiguration(identifier: nil, sourcePoint: g.location(in: view))
@@ -2448,6 +3048,7 @@ final class BoardViewController: UIViewController,
 
     private func insert(_ item: BoardItem) {
         var newItem = item
+        newItem.layer = activeLayerID
         let c = visibleCenter
         // 連続で追加しても重ならないよう少しずらす
         let shift = CGFloat(data.items.count % 6) * 16
@@ -2603,6 +3204,7 @@ final class BoardViewController: UIViewController,
             var item = BoardItem(kind: .pdf, frame: CGRect(x: c.x - box.width / 2, y: y, width: box.width, height: box.height))
             item.fileRef = name
             item.page = i
+            item.layer = activeLayerID
             item.displayName = url.lastPathComponent
             newItems.append(item)
             if let a = area {
@@ -2695,20 +3297,28 @@ final class BoardViewController: UIViewController,
         guard let id = selectedID else { return }
         mutate { d in
             guard let i = d.items.firstIndex(where: { $0.id == id }) else { return }
+            let lid = d.layerID(of: d.items[i])
+            // 同じレイヤーにいる部品の位置（下から順）
+            let peers = d.items.indices.filter { d.layerID(of: d.items[$0]) == lid }
+            guard let pos = peers.firstIndex(of: i), let first = peers.first, let last = peers.last else { return }
             switch op {
             case .front:
-                let item = d.items.remove(at: i)
-                d.items.append(item)
+                if i != last {
+                    let item = d.items.remove(at: i)
+                    d.items.insert(item, at: last)
+                }
             case .back:
-                let item = d.items.remove(at: i)
-                d.items.insert(item, at: 0)
+                if i != first {
+                    let item = d.items.remove(at: i)
+                    d.items.insert(item, at: first)
+                }
             case .forward:
-                if i < d.items.count - 1 {
-                    d.items.swapAt(i, i + 1)
+                if pos < peers.count - 1 {
+                    d.items.swapAt(i, peers[pos + 1])
                 }
             case .backward:
-                if i > 0 {
-                    d.items.swapAt(i, i - 1)
+                if pos > 0 {
+                    d.items.swapAt(i, peers[pos - 1])
                 }
             }
         }
@@ -2940,13 +3550,21 @@ final class BoardViewController: UIViewController,
 
     // MARK: 拡大率・表示位置・シーン
 
+    /// 表示中のレイヤーにある手書きと部品を、すべて囲む長方形
     private func contentBounds() -> CGRect? {
         var result: CGRect?
-        let ink = canvasView.drawing.bounds
-        if !ink.isNull && !ink.isEmpty && !ink.isInfinite {
-            result = ink
+        for (id, ink) in currentDrawings() where data.isLayerVisible(id) {
+            let b = ink.bounds
+            if ink.strokes.isEmpty || b.isNull || b.isEmpty || b.isInfinite {
+                continue
+            }
+            if let r = result {
+                result = r.union(b)
+            } else {
+                result = b
+            }
         }
-        for item in data.items {
+        for item in data.items where data.isLayerVisible(data.layerID(of: item)) {
             if let r = result {
                 result = r.union(item.visualBounds)
             } else {
@@ -3047,6 +3665,7 @@ final class BoardViewController: UIViewController,
     private func applyZoom() {
         let z = canvasView.zoomScale
         contentView.transform = CGAffineTransform(scaleX: z, y: z)
+        topView.transform = CGAffineTransform(scaleX: z, y: z)
         let percent = Int((z * 100).rounded())
         if model.zoomPercent != percent {
             model.zoomPercent = percent
@@ -3075,13 +3694,13 @@ final class BoardViewController: UIViewController,
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(safeName + (pdf ? ".pdf" : ".png"))
 
-        let drawing = canvasView.drawing
+        let allInk = currentDrawings()
         var out: Data?
         if pdf {
-            out = BoardRenderer.pdf(rect: rect, drawing: drawing, data: data, images: images, board: boardID)
+            out = BoardRenderer.pdf(rect: rect, drawings: allInk, data: data, images: images, board: boardID)
         } else {
             let scale = min(2.0, sqrt(16_000_000 / (rect.width * rect.height)))
-            let image = BoardRenderer.image(rect: rect, scale: scale, drawing: drawing, data: data, images: images, board: boardID)
+            let image = BoardRenderer.image(rect: rect, scale: scale, drawings: allInk, data: data, images: images, board: boardID)
             out = image.pngData()
         }
         guard let bytes = out else { return }
@@ -3116,7 +3735,7 @@ final class BoardViewController: UIViewController,
         isRendering = true
 
         let generation = loupeGeneration
-        let drawing = canvasView.drawing
+        let drawing = currentDrawings()
         let snapshot = data
         let imageSnapshot = images
         let boardSnapshot = boardID
@@ -3147,7 +3766,7 @@ final class BoardViewController: UIViewController,
             let image = BoardRenderer.image(
                 rect: rect,
                 scale: renderScale,
-                drawing: drawing,
+                drawings: drawing,
                 data: snapshot,
                 images: imageSnapshot,
                 board: boardSnapshot,
@@ -3179,7 +3798,7 @@ final class BoardViewController: UIViewController,
     private func scheduleFineLoupe(
         rect: CGRect,
         scale: CGFloat,
-        drawing: PKDrawing,
+        drawing: [UUID: PKDrawing],
         data: BoardData,
         images: [String: UIImage],
         board: UUID?,
@@ -3191,7 +3810,7 @@ final class BoardViewController: UIViewController,
                 let image = BoardRenderer.image(
                     rect: rect,
                     scale: scale,
-                    drawing: drawing,
+                    drawings: drawing,
                     data: data,
                     images: images,
                     board: board,
