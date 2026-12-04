@@ -2216,8 +2216,11 @@ final class BoardViewController: UIViewController,
                 byLayer[lid, default: []].append(item)
             }
         }
+        // 下の板（PencilKit の線より下）と上の板（線より手前）に、それぞれ並べたい順を作る
+        var wantBottom: [UIView] = []
+        var wantTop: [UIView] = []
         for (index, layer) in layers.enumerated() {
-            let container: UIView = (index <= activeIndex) ? contentView : topView
+            let isBottom = (index <= activeIndex)
             for item in byLayer[layer.id] ?? [] {
                 var target: UIView?
                 if let v = itemViews[item.id] {
@@ -2228,22 +2231,45 @@ final class BoardViewController: UIViewController,
                 guard let v = target else { continue }
                 v.isHidden = !layer.visible
                 if layer.visible {
-                    // 同じ親に付け直すと、いちばん手前へ移る。順に付け直すことで並びを作る
-                    container.addSubview(v)
+                    if isBottom {
+                        wantBottom.append(v)
+                    } else {
+                        wantTop.append(v)
+                    }
                 }
             }
             if let ink = inkViews[layer.id] {
                 ink.isHidden = !layer.visible
                 if layer.visible {
-                    container.addSubview(ink)
+                    if isBottom {
+                        wantBottom.append(ink)
+                    } else {
+                        wantTop.append(ink)
+                    }
                 }
             }
         }
+        applyOrder(wantBottom, in: contentView)
+        applyOrder(wantTop, in: topView)
+
         topView.bringSubviewToFront(selectionView)
         for h in handleViews {
             topView.bringSubviewToFront(h)
         }
         topView.bringSubviewToFront(rotateHandleView)
+    }
+
+    /// 並びがすでに合っていれば何もしない（付け直すとPDFや手書きのタイルが描き直しになるため）
+    private func applyOrder(_ wanted: [UIView], in container: UIView) {
+        let managed = Set(wanted.map { ObjectIdentifier($0) })
+        let current = container.subviews.filter { managed.contains(ObjectIdentifier($0)) }
+        if current.count == wanted.count && zip(current, wanted).allSatisfy({ $0 === $1 }) {
+            return
+        }
+        // 同じ親に付け直すと、いちばん手前へ移る。順に付け直すことで並びを作る
+        for v in wanted {
+            container.addSubview(v)
+        }
     }
 
     /// レイヤーを操作した後の共通処理。取り消し履歴は、レイヤー構成が変わると食い違うので消す
