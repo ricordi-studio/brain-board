@@ -6,7 +6,12 @@ import UniformTypeIdentifiers
 import Combine
 
 // ============================================================
-// 閲覧モード付きボード 第5版（レイヤー）
+// 閲覧モード付きボード 第6版（ファイル操作と書き出し）
+// ・ボードの新規 / 開く / 複製 / 名前変更 / 削除、ボードファイルの書き出しと読み込み
+// ・書き出し：PNG、JPEG、PDF、パワーポイント（1シーン = 1スライド）
+// ・標準の長押しメニュー（Select All / Insert Space）を出さない
+// ・部品を選んだままレイヤーを選ぶと、その部品がそのレイヤーへ移る
+// --- 以下は第5版まで ---
 // ・レイヤーの追加 / 削除 / 並べ替え / 表示切替 / 名前変更
 // ・各レイヤーが手書きと部品の両方を持つ。描き込むのは「作業レイヤー」1枚
 // ・重なり順の操作は同じレイヤーの中だけで効く
@@ -357,8 +362,312 @@ enum BoardStore {
         try? FileManager.default.removeItem(at: inkURL(layer, board: board))
     }
 
+    /// ボードを丸ごと複製する
+    static func copyBoard(from: UUID, to: UUID) -> Bool {
+        let src = root.appendingPathComponent(from.uuidString, isDirectory: true)
+        let dst = root.appendingPathComponent(to.uuidString, isDirectory: true)
+        do {
+            try FileManager.default.copyItem(at: src, to: dst)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     static func deleteBoard(_ id: UUID) {
         try? FileManager.default.removeItem(at: root.appendingPathComponent(id.uuidString, isDirectory: true))
+    }
+}
+
+// BEGIN-ARCHIVE
+// ここから END-ARCHIVE までは Foundation だけで動く部分（ZIP と パワーポイント形式の組み立て）。
+// 自動テストでは、この区間だけを取り出して単体で動かし、できたファイルを検証している
+
+struct ArchiveFile {
+    let name: String
+    let data: Data
+}
+
+/// 無圧縮の ZIP を作る・読む。パワーポイント形式とボードファイルの入れ物に使う
+enum ZipArchive {
+    private static let table: [UInt32] = (0..<256).map { i -> UInt32 in
+        var c = UInt32(i)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
+        }
+        return c
+    }
+
+    static func crc32(_ data: Data) -> UInt32 {
+        var c: UInt32 = 0xFFFFFFFF
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            for byte in raw {
+                c = table[Int((c ^ UInt32(byte)) & 0xFF)] ^ (c >> 8)
+            }
+        }
+        return c ^ 0xFFFFFFFF
+    }
+
+    private static func put16(_ v: Int, _ d: inout Data) {
+        d.append(UInt8(v & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF))
+    }
+
+    private static func put32(_ v: UInt32, _ d: inout Data) {
+        d.append(UInt8(v & 0xFF))
+        d.append(UInt8((v >> 8) & 0xFF))
+        d.append(UInt8((v >> 16) & 0xFF))
+        d.append(UInt8((v >> 24) & 0xFF))
+    }
+
+    static func make(_ files: [ArchiveFile]) -> Data {
+        var out = Data()
+        var central = Data()
+        for f in files {
+            let name = Data(f.name.utf8)
+            let crc = crc32(f.data)
+            let size = UInt32(f.data.count)
+            let offset = UInt32(out.count)
+
+            // 各ファイルの見出し
+            put32(0x04034b50, &out)
+            put16(20, &out)
+            put16(0x0800, &out)
+            put16(0, &out)
+            put16(0, &out)
+            put16(0x21, &out)
+            put32(crc, &out)
+            put32(size, &out)
+            put32(size, &out)
+            put16(name.count, &out)
+            put16(0, &out)
+            out.append(name)
+            out.append(f.data)
+
+            // 末尾に置く目次
+            put32(0x02014b50, &central)
+            put16(20, &central)
+            put16(20, &central)
+            put16(0x0800, &central)
+            put16(0, &central)
+            put16(0, &central)
+            put16(0x21, &central)
+            put32(crc, &central)
+            put32(size, &central)
+            put32(size, &central)
+            put16(name.count, &central)
+            put16(0, &central)
+            put16(0, &central)
+            put16(0, &central)
+            put16(0, &central)
+            put32(0, &central)
+            put32(offset, &central)
+            central.append(name)
+        }
+        let centralOffset = UInt32(out.count)
+        out.append(central)
+        put32(0x06054b50, &out)
+        put16(0, &out)
+        put16(0, &out)
+        put16(files.count, &out)
+        put16(files.count, &out)
+        put32(UInt32(central.count), &out)
+        put32(centralOffset, &out)
+        put16(0, &out)
+        return out
+    }
+
+    /// このアプリが作った無圧縮の ZIP を読む。圧縮された ZIP は扱わない（nil を返す）
+    static func read(_ data: Data) -> [ArchiveFile]? {
+        let bytes = [UInt8](data)
+        func u16(_ i: Int) -> Int {
+            Int(bytes[i]) | (Int(bytes[i + 1]) << 8)
+        }
+        func u32(_ i: Int) -> Int {
+            Int(bytes[i]) | (Int(bytes[i + 1]) << 8) | (Int(bytes[i + 2]) << 16) | (Int(bytes[i + 3]) << 24)
+        }
+        guard bytes.count >= 22 else { return nil }
+        var eocd = -1
+        var i = bytes.count - 22
+        while i >= 0 {
+            if u32(i) == 0x06054b50 {
+                eocd = i
+                break
+            }
+            i -= 1
+        }
+        guard eocd >= 0 else { return nil }
+        let count = u16(eocd + 10)
+        var p = u32(eocd + 16)
+        var result: [ArchiveFile] = []
+        for _ in 0..<count {
+            guard p + 46 <= bytes.count, u32(p) == 0x02014b50 else { return nil }
+            let method = u16(p + 10)
+            let size = u32(p + 20)
+            let nameLen = u16(p + 28)
+            let extraLen = u16(p + 30)
+            let commentLen = u16(p + 32)
+            let local = u32(p + 42)
+            guard method == 0, p + 46 + nameLen <= bytes.count else { return nil }
+            let name = String(decoding: bytes[(p + 46)..<(p + 46 + nameLen)], as: UTF8.self)
+            guard local + 30 <= bytes.count, u32(local) == 0x04034b50 else { return nil }
+            let start = local + 30 + u16(local + 26) + u16(local + 28)
+            guard start + size <= bytes.count else { return nil }
+            if !name.hasSuffix("/") {
+                result.append(ArchiveFile(name: name, data: Data(bytes[start..<(start + size)])))
+            }
+            p += 46 + nameLen + extraLen + commentLen
+        }
+        return result
+    }
+}
+
+struct PPTXSlide {
+    let jpeg: Data
+    let width: Double
+    let height: Double
+}
+
+/// 画像を1枚ずつスライドに貼ったパワーポイント形式（.pptx）を組み立てる
+enum PPTXBuilder {
+    static let slideW = 12192000
+    static let slideH = 6858000
+    static let xmlDecl = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    static let ns = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\""
+    static let relNS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    static let contentTypesHead = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+"""
+    static let rootRels = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>
+"""
+    static let master = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>
+"""
+    static let masterRels = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>
+"""
+    static let layout = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank" preserve="1"><p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>
+"""
+    static let layoutRels = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>
+"""
+    static let theme = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme><a:fmtScheme name="Office"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>
+"""
+
+    private static func file(_ name: String, _ text: String) -> ArchiveFile {
+        ArchiveFile(name: name, data: Data(text.utf8))
+    }
+
+    static func make(_ slides: [PPTXSlide]) -> Data {
+        let n = slides.count
+        var files: [ArchiveFile] = []
+
+        var types = contentTypesHead
+        for i in 1...max(1, n) where i <= n {
+            types += "<Override PartName=\"/ppt/slides/slide\(i).xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+        }
+        types += "</Types>"
+        files.append(file("[Content_Types].xml", types))
+        files.append(file("_rels/.rels", rootRels))
+
+        var pres = xmlDecl + "<p:presentation \(ns)><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst><p:sldIdLst>"
+        for i in 1...max(1, n) where i <= n {
+            pres += "<p:sldId id=\"\(255 + i)\" r:id=\"rId\(i + 1)\"/>"
+        }
+        pres += "</p:sldIdLst><p:sldSz cx=\"\(slideW)\" cy=\"\(slideH)\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>"
+        files.append(file("ppt/presentation.xml", pres))
+
+        var rels = xmlDecl + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"\(relNS)/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>"
+        for i in 1...max(1, n) where i <= n {
+            rels += "<Relationship Id=\"rId\(i + 1)\" Type=\"\(relNS)/slide\" Target=\"slides/slide\(i).xml\"/>"
+        }
+        rels += "<Relationship Id=\"rId\(n + 2)\" Type=\"\(relNS)/theme\" Target=\"theme/theme1.xml\"/></Relationships>"
+        files.append(file("ppt/_rels/presentation.xml.rels", rels))
+
+        files.append(file("ppt/slideMasters/slideMaster1.xml", master))
+        files.append(file("ppt/slideMasters/_rels/slideMaster1.xml.rels", masterRels))
+        files.append(file("ppt/slideLayouts/slideLayout1.xml", layout))
+        files.append(file("ppt/slideLayouts/_rels/slideLayout1.xml.rels", layoutRels))
+        files.append(file("ppt/theme/theme1.xml", theme))
+
+        for (index, slide) in slides.enumerated() {
+            let i = index + 1
+            // 縦横比を保って、スライドの中央にできるだけ大きく置く
+            let w = max(1, slide.width)
+            let h = max(1, slide.height)
+            let s = min(Double(slideW) / w, Double(slideH) / h)
+            let cx = Int(w * s)
+            let cy = Int(h * s)
+            let x = (slideW - cx) / 2
+            let y = (slideH - cy) / 2
+
+            let xml = xmlDecl + "<p:sld \(ns)><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr><p:pic><p:nvPicPr><p:cNvPr id=\"2\" name=\"Board \(i)\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"rId2\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x=\"\(x)\" y=\"\(y)\"/><a:ext cx=\"\(cx)\" cy=\"\(cy)\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
+            files.append(file("ppt/slides/slide\(i).xml", xml))
+
+            let srel = xmlDecl + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"\(relNS)/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"rId2\" Type=\"\(relNS)/image\" Target=\"../media/image\(i).jpeg\"/></Relationships>"
+            files.append(file("ppt/slides/_rels/slide\(i).xml.rels", srel))
+            files.append(ArchiveFile(name: "ppt/media/image\(i).jpeg", data: slide.jpeg))
+        }
+        return ZipArchive.make(files)
+    }
+}
+// END-ARCHIVE
+
+/// ボード1枚を1つのファイル（.brainboard）にまとめる・取り出す
+enum BoardPackage {
+    static func pack(board: UUID, name: String) -> Data? {
+        let dir = BoardStore.dir(board)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return nil }
+        var files: [ArchiveFile] = []
+        let meta: [String: String] = ["name": name, "format": "1"]
+        if let m = try? JSONEncoder().encode(meta) {
+            files.append(ArchiveFile(name: "meta.json", data: m))
+        }
+        for n in names.sorted() where n != "meta.json" {
+            let url = dir.appendingPathComponent(n)
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+            if let d = try? Data(contentsOf: url) {
+                files.append(ArchiveFile(name: n, data: d))
+            }
+        }
+        return ZipArchive.make(files)
+    }
+
+    /// 新しいボードとして取り出す。ボードファイルでなければ nil
+    static func unpack(_ data: Data) -> BoardMeta? {
+        guard let files = ZipArchive.read(data),
+              files.contains(where: { $0.name == "board.json" }) else {
+            return nil
+        }
+        let id = UUID()
+        let dir = BoardStore.dir(id)
+        var name = "読み込んだボード"
+        for f in files {
+            if f.name == "meta.json" {
+                if let m = try? JSONDecoder().decode([String: String].self, from: f.data),
+                   let n = m["name"], !n.isEmpty {
+                    name = n
+                }
+                continue
+            }
+            // フォルダの外へ書き出すような名前は受け付けない
+            if f.name.isEmpty || f.name.contains("/") || f.name.contains("..") {
+                continue
+            }
+            try? f.data.write(to: dir.appendingPathComponent(f.name), options: .atomic)
+        }
+        return BoardMeta(id: id, name: name, modified: Date())
     }
 }
 
@@ -1014,7 +1323,7 @@ struct ContentView: View {
         .barStyle()
     }
 
-    // 右上：一覧・取り消し・共有・その他・新規
+    // 右上：一覧・取り消し・書き出し・ファイル・新規
     private var topRight: some View {
         HStack(spacing: 4) {
             IconButton(symbol: "square.stack") {
@@ -1028,31 +1337,60 @@ struct ContentView: View {
             }
             Menu {
                 Button {
-                    model.controller?.export(pdf: false)
+                    model.controller?.export(.png)
                 } label: {
-                    Label("画像（PNG）で書き出す", systemImage: "photo")
+                    Label("画像（PNG）", systemImage: "photo")
                 }
                 Button {
-                    model.controller?.export(pdf: true)
+                    model.controller?.export(.jpeg)
                 } label: {
-                    Label("PDFで書き出す", systemImage: "doc.richtext")
+                    Label("画像（JPEG）", systemImage: "photo")
+                }
+                Button {
+                    model.controller?.export(.pdf)
+                } label: {
+                    Label("PDF", systemImage: "doc.richtext")
+                }
+                Button {
+                    model.controller?.export(.pptx)
+                } label: {
+                    Label("パワーポイント（1シーン＝1スライド）", systemImage: "rectangle.on.rectangle")
+                }
+                Divider()
+                Button {
+                    model.controller?.export(.boardFile)
+                } label: {
+                    Label("ボードファイル（保管・受け渡し用）", systemImage: "archivebox")
                 }
             } label: {
                 IconLabel(symbol: "square.and.arrow.up")
             }
             Menu {
-                Button("ボード名を変更") {
+                Button("新規ボード") {
+                    model.controller?.newBoard()
+                }
+                Button("ボードを開く") {
+                    showBoards = true
+                }
+                Button("複製して開く（名前を付けて保存）") {
+                    model.controller?.duplicateCurrentBoard()
+                }
+                Button("名前を変更") {
                     renameText = model.boardName
                     showRename = true
+                }
+                Button("ボードファイルを読み込む") {
+                    model.controller?.importBoardFile()
+                }
+                Divider()
+                Button("貼り付け") {
+                    model.controller?.pasteClipboard()
                 }
                 Button("全体を表示") {
                     model.controller?.zoomToFit()
                 }
                 Button(model.showGrid ? "ドット方眼を隠す" : "ドット方眼を表示") {
                     model.showGrid.toggle()
-                }
-                Button("ボード一覧") {
-                    showBoards = true
                 }
             } label: {
                 IconLabel(symbol: "ellipsis")
@@ -1202,29 +1540,73 @@ struct SelectionBar: View {
 struct BoardListView: View {
     @ObservedObject var model: BoardModel
     @Binding var isPresented: Bool
+    @State private var renameTarget: UUID?
+    @State private var renameText = ""
+    @State private var showRename = false
+    @State private var deleteTarget: BoardMeta?
+    @State private var showDelete = false
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ja_JP")
+        f.dateFormat = "yyyy/MM/dd HH:mm"
+        return f
+    }()
+
+    /// 新しく触ったボードが上
+    private var sorted: [BoardMeta] {
+        model.boards.sorted { $0.modified > $1.modified }
+    }
 
     var body: some View {
         NavigationView {
             List {
-                ForEach(model.boards) { board in
-                    Button {
-                        model.controller?.openBoard(board.id)
-                        isPresented = false
-                    } label: {
-                        HStack {
-                            Text(board.name)
-                                .foregroundColor(.primary)
-                            Spacer()
-                            if board.id == model.currentBoardID {
-                                Image(systemName: "checkmark")
+                Section(footer: Text("描いた内容は自動で保存されます。右上の共有ボタンから、ボードファイルとして書き出して保管できます。")) {
+                    ForEach(sorted) { board in
+                        HStack(spacing: 12) {
+                            Button {
+                                model.controller?.openBoard(board.id)
+                                isPresented = false
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(board.name)
+                                            .foregroundColor(.primary)
+                                        Text(BoardListView.dateFormatter.string(from: board.modified))
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    if board.id == model.currentBoardID {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+
+                            Menu {
+                                Button("開く") {
+                                    model.controller?.openBoard(board.id)
+                                    isPresented = false
+                                }
+                                Button("複製") {
+                                    model.controller?.duplicateBoard(board.id, open: false)
+                                }
+                                Button("名前を変更") {
+                                    renameTarget = board.id
+                                    renameText = board.name
+                                    showRename = true
+                                }
+                                Button("削除", role: .destructive) {
+                                    deleteTarget = board
+                                    showDelete = true
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .frame(width: 30, height: 30)
                             }
                         }
-                    }
-                }
-                .onDelete { offsets in
-                    let ids = offsets.map { model.boards[$0].id }
-                    for id in ids {
-                        model.controller?.deleteBoard(id)
                     }
                 }
             }
@@ -1235,12 +1617,34 @@ struct BoardListView: View {
                         isPresented = false
                     }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button("読み込む") {
+                        model.controller?.importBoardFile()
+                    }
                     Button("新規ボード") {
                         model.controller?.newBoard()
                         isPresented = false
                     }
                 }
+            }
+            .alert("ボード名を変更", isPresented: $showRename) {
+                TextField("名前", text: $renameText)
+                Button("変更") {
+                    if let id = renameTarget {
+                        model.controller?.renameBoard(id: id, name: renameText)
+                    }
+                }
+                Button("キャンセル", role: .cancel) {}
+            }
+            .alert("ボードを削除しますか？", isPresented: $showDelete) {
+                Button("削除", role: .destructive) {
+                    if let board = deleteTarget {
+                        model.controller?.deleteBoard(board.id)
+                    }
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("「\(deleteTarget?.name ?? "")」を削除します。この操作は取り消せません。")
             }
         }
         .navigationViewStyle(.stack)
@@ -1468,6 +1872,17 @@ final class PDFTileView: UIView {
         ctx.clip(to: area)
         ItemRenderer.drawPDF(page, in: ItemRenderer.fullRect(for: area, crop: crop), ctx: ctx)
         ctx.restoreGState()
+    }
+}
+
+/// ペン部品が持つ標準メニューのうち「Select All」「Insert Space」を出さないようにしたキャンバス
+final class BoardCanvasView: PKCanvasView {
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        let name = NSStringFromSelector(action).lowercased()
+        if name.hasPrefix("selectall") || name.contains("insertspace") {
+            return false
+        }
+        return super.canPerformAction(action, withSender: sender)
     }
 }
 
@@ -1745,6 +2160,16 @@ final class BoardViewController: UIViewController,
         case none, move, resize, rotate
     }
 
+    private enum PickerPurpose {
+        case attach, boardFile
+    }
+
+    enum ExportKind {
+        case png, jpeg, pdf, pptx, boardFile
+    }
+
+    private var pickerPurpose = PickerPurpose.attach
+
     enum ZOrderOp {
         case front, forward, backward, back
     }
@@ -1754,7 +2179,7 @@ final class BoardViewController: UIViewController,
     private static var clipboardBoard: UUID?
 
     private let model: BoardModel
-    private let canvasView = PKCanvasView()
+    private let canvasView = BoardCanvasView()
     private let toolPicker = PKToolPicker()
     private let loupe = LoupeView()
 
@@ -1948,6 +2373,34 @@ final class BoardViewController: UIViewController,
         super.viewDidAppear(animated)
         toolPicker.addObserver(canvasView)
         updateMode()
+        suppressSystemMenus()
+    }
+
+    /// ペン部品が自前で持っている長押しメニュー（Select All / Insert Space）を止める。
+    /// メニューの仕掛けと、それを呼び出す長押しの両方を外す
+    private func suppressSystemMenus() {
+        stripSystemMenus(in: canvasView)
+    }
+
+    private func stripSystemMenus(in root: UIView) {
+        if root === contentView || root === topView {
+            return
+        }
+        for interaction in root.interactions where interaction is UIEditMenuInteraction {
+            root.removeInteraction(interaction)
+        }
+        for g in root.gestureRecognizers ?? [] {
+            if g === objectLongPress || g === canvasView.drawingGestureRecognizer {
+                continue
+            }
+            // 長く押してから反応する種類だけ止める（すぐ反応する移動用のものは残す）
+            if let long = g as? UILongPressGestureRecognizer, long.minimumPressDuration >= 0.3 {
+                long.isEnabled = false
+            }
+        }
+        for sub in root.subviews {
+            stripSystemMenus(in: sub)
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -2118,6 +2571,7 @@ final class BoardViewController: UIViewController,
         refreshItems()
         publishBoardState()
         publishLayers()
+        suppressSystemMenus()
 
         if didInitialLayout {
             centerOnContent()
@@ -2281,7 +2735,27 @@ final class BoardViewController: UIViewController,
         saveNow()
     }
 
+    /// レイヤー一覧でレイヤーを選んだとき。
+    /// 部品を選んだままなら、その部品を選んだレイヤーへ移してから切り替える
     func setActiveLayer(_ id: UUID) {
+        guard let target = data.layerList.first(where: { $0.id == id }) else { return }
+        if let item = selectedItem, data.layerID(of: item) != id {
+            let movingID = item.id
+            if let i = data.items.firstIndex(where: { $0.id == movingID }) {
+                var moved = data.items.remove(at: i)
+                moved.layer = id
+                // 移した先のレイヤーでは、いちばん手前に置く
+                data.items.append(moved)
+            }
+            if id != activeLayerID {
+                switchActiveLayer(to: id, announce: false)
+            } else {
+                layersChanged()
+            }
+            select(movingID)
+            setHint("選択中の部品を「\(target.name)」へ移しました")
+            return
+        }
         switchActiveLayer(to: id, announce: false)
     }
 
@@ -2432,11 +2906,75 @@ final class BoardViewController: UIViewController,
     }
 
     func renameBoard(_ name: String) {
+        if let id = boardID {
+            renameBoard(id: id, name: name)
+        }
+    }
+
+    func renameBoard(id: UUID, name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let i = boards.firstIndex(where: { $0.id == boardID }) else { return }
+        guard !trimmed.isEmpty, let i = boards.firstIndex(where: { $0.id == id }) else { return }
         boards[i].name = trimmed
         BoardStore.saveIndex(boards)
         publishBoardState()
+    }
+
+    func duplicateCurrentBoard() {
+        if let id = boardID {
+            duplicateBoard(id, open: true)
+        }
+    }
+
+    func duplicateBoard(_ id: UUID, open: Bool) {
+        guard let source = boards.first(where: { $0.id == id }) else { return }
+        if id == boardID {
+            saveNow()
+        }
+        let copy = BoardMeta(id: UUID(), name: source.name + " のコピー", modified: Date())
+        guard BoardStore.copyBoard(from: id, to: copy.id) else {
+            setHint("複製できませんでした")
+            return
+        }
+        boards.append(copy)
+        BoardStore.saveIndex(boards)
+        if open {
+            load(boardID: copy.id)
+            setHint("「\(copy.name)」として複製しました")
+        } else {
+            publishBoardState()
+        }
+    }
+
+    /// いちばん手前に出ている画面の上に重ねて表示する（ボード一覧を開いたままでも出せるように）
+    private func presentOnTop(_ controller: UIViewController) {
+        var top: UIViewController = self
+        while let next = top.presentedViewController {
+            top = next
+        }
+        top.present(controller, animated: true)
+    }
+
+    func importBoardFile() {
+        pickerPurpose = .boardFile
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.item], asCopy: true)
+        picker.delegate = self
+        presentOnTop(picker)
+    }
+
+    private func importBoard(from url: URL) {
+        guard let bytes = try? Data(contentsOf: url), let meta = BoardPackage.unpack(bytes) else {
+            setHint("ボードファイルとして読み込めませんでした")
+            return
+        }
+        saveNow()
+        boards.append(meta)
+        BoardStore.saveIndex(boards)
+        load(boardID: meta.id)
+        setHint("「\(meta.name)」を読み込みました")
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        pickerPurpose = .attach
     }
 
     // MARK: 画面側の設定を反映
@@ -2507,6 +3045,7 @@ final class BoardViewController: UIViewController,
             select(nil)
         }
         updateSelectionOverlay()
+        suppressSystemMenus()
     }
 
     private func setHint(_ text: String?) {
@@ -2912,6 +3451,7 @@ final class BoardViewController: UIViewController,
     @objc private func handleObjectLongPress(_ g: UILongPressGestureRecognizer) {
         guard g.state == .began else { return }
         guard let hit = hitItem(at: g.location(in: contentView)) else { return }
+        suppressSystemMenus()
         activateLayer(of: hit)
         select(hit.id)
         menuItemID = hit.id
@@ -3176,12 +3716,20 @@ final class BoardViewController: UIViewController,
     }
 
     func pickFile() {
+        pickerPurpose = .attach
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.item], asCopy: true)
         picker.delegate = self
         present(picker, animated: true)
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        if pickerPurpose == .boardFile {
+            pickerPurpose = .attach
+            if let url = urls.first {
+                importBoard(from: url)
+            }
+            return
+        }
         guard let url = urls.first, let id = boardID else { return }
         if url.pathExtension.lowercased() == "pdf" {
             addPDF(from: url)
@@ -3710,26 +4258,56 @@ final class BoardViewController: UIViewController,
 
     // MARK: 書き出し
 
-    func export(pdf: Bool) {
-        guard let rect = contentBounds()?.insetBy(dx: -40, dy: -40), rect.width > 0, rect.height > 0 else {
-            setHint("書き出す内容がまだありません")
+    func export(_ kind: ExportKind) {
+        let rawName = model.boardName.isEmpty ? "board" : model.boardName
+        let safeName = rawName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        let folder = FileManager.default.temporaryDirectory
+        var out: Data?
+        var ext = "png"
+
+        switch kind {
+        case .boardFile:
+            saveNow()
+            ext = "brainboard"
+            if let id = boardID {
+                out = BoardPackage.pack(board: id, name: rawName)
+            }
+        case .pptx:
+            ext = "pptx"
+            out = makePPTX()
+            if out == nil {
+                setHint("書き出す内容がまだありません")
+                return
+            }
+        case .png, .jpeg, .pdf:
+            guard let rect = contentBounds()?.insetBy(dx: -40, dy: -40), rect.width > 0, rect.height > 0 else {
+                setHint("書き出す内容がまだありません")
+                return
+            }
+            let allInk = currentDrawings()
+            if kind == .pdf {
+                ext = "pdf"
+                out = BoardRenderer.pdf(rect: rect, drawings: allInk, data: data, images: images, board: boardID)
+            } else {
+                let scale = min(2.0, sqrt(16_000_000 / (rect.width * rect.height)))
+                let image = BoardRenderer.image(rect: rect, scale: scale, drawings: allInk, data: data, images: images, board: boardID)
+                if kind == .jpeg {
+                    ext = "jpg"
+                    out = image.jpegData(compressionQuality: 0.9)
+                } else {
+                    ext = "png"
+                    out = image.pngData()
+                }
+            }
+        }
+
+        guard let bytes = out else {
+            setHint("書き出しに失敗しました")
             return
         }
-        let rawName = model.boardName.isEmpty ? "board" : model.boardName
-        let safeName = rawName.replacingOccurrences(of: "/", with: "-")
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent(safeName + (pdf ? ".pdf" : ".png"))
-
-        let allInk = currentDrawings()
-        var out: Data?
-        if pdf {
-            out = BoardRenderer.pdf(rect: rect, drawings: allInk, data: data, images: images, board: boardID)
-        } else {
-            let scale = min(2.0, sqrt(16_000_000 / (rect.width * rect.height)))
-            let image = BoardRenderer.image(rect: rect, scale: scale, drawings: allInk, data: data, images: images, board: boardID)
-            out = image.pngData()
-        }
-        guard let bytes = out else { return }
+        let url = folder.appendingPathComponent(safeName + "." + ext)
         do {
             try bytes.write(to: url, options: .atomic)
         } catch {
@@ -3742,6 +4320,35 @@ final class BoardViewController: UIViewController,
             pop.sourceRect = CGRect(x: view.bounds.maxX - 140, y: 60, width: 1, height: 1)
         }
         present(share, animated: true)
+    }
+
+    /// パワーポイント形式を作る。シーンがあれば1シーン＝1スライド、無ければ全体を1枚にする
+    private func makePPTX() -> Data? {
+        let allInk = currentDrawings()
+        let viewSize = canvasView.bounds.size
+        var rects: [CGRect] = []
+        for scene in data.scenes {
+            let z = max(0.01, scene.zoom)
+            let w = viewSize.width / z
+            let h = viewSize.height / z
+            rects.append(CGRect(x: scene.center.x - w / 2, y: scene.center.y - h / 2, width: w, height: h))
+        }
+        if rects.isEmpty {
+            guard let whole = contentBounds()?.insetBy(dx: -40, dy: -40) else { return nil }
+            rects = [whole]
+        }
+        var slides: [PPTXSlide] = []
+        for rect in rects where rect.width > 0 && rect.height > 0 {
+            let scale = min(3.0, sqrt(8_000_000 / (rect.width * rect.height)))
+            let image = BoardRenderer.image(rect: rect, scale: scale, drawings: allInk, data: data, images: images, board: boardID)
+            if let jpeg = image.jpegData(compressionQuality: 0.9) {
+                slides.append(PPTXSlide(jpeg: jpeg, width: Double(rect.width), height: Double(rect.height)))
+            }
+        }
+        if slides.isEmpty {
+            return nil
+        }
+        return PPTXBuilder.make(slides)
     }
 
     // MARK: 拡大窓の描画

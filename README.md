@@ -15,3 +15,8 @@
 
 Swift Playground のプレビューは、自作クラスを継承してメソッドを上書きする書き方でエラーになる。
 自作クラス同士の継承は使わない。
+
+## 自動テスト
+
+- `Tests/` には、ZIP とパワーポイント形式を作る部分だけを取り出して動かすテストがある
+- `Sources/ContentView.swift` の `BEGIN-ARCHIVE`〜`END-ARCHIVE` の区間は Foundation だけで動くように保つ

@@ -11,6 +11,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: ZIP / PowerPoint self-test
+        run: |
+          set -e
+          work="$RUNNER_TEMP/arc"
+          mkdir -p "$work" && cd "$work"
+          python3 -m venv venv
+          ./venv/bin/pip -q install pillow python-pptx
+          ./venv/bin/python "$GITHUB_WORKSPACE/Tests/make_jpegs.py"
+          {
+            echo 'import Foundation'
+            sed -n '/^\/\/ BEGIN-ARCHIVE/,/^\/\/ END-ARCHIVE/p' "$GITHUB_WORKSPACE/Sources/ContentView.swift"
+            cat "$GITHUB_WORKSPACE/Tests/archive_main.swift"
+          } > main.swift
+          swiftc -O main.swift -o arctest
+          ./arctest
+          unzip -tq out.zip
+          ./venv/bin/python "$GITHUB_WORKSPACE/Tests/check_pptx.py"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
